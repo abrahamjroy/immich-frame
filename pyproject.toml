@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "immich-frame"
+version = "1.0.0"
+description = "Cross-platform digital photo frame for Immich with Apple-style clock, 5-day weather, and animated weather backdrops"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.6",
+    "requests>=2.31",
+    "Pillow>=10.0",
+]
+
+[project.scripts]
+immich-frame = "immich_frame:main"
+
+[tool.setuptools]
+py-modules = ["immich_frame"]
