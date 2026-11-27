@@ -392,8 +392,8 @@ def compute_crop_origin(
     return max(0, min(scaled_w - target_w, x)), max(0, min(scaled_h - target_h, y))
 
 
-def _gaussian_blur_backdrop(pixmap: QtGui.QPixmap, target_size: QtCore.QSize) -> QtGui.QPixmap:
-    """Create a smooth Gaussian-blurred backdrop at target_size using Pillow."""
+def _build_portrait_backdrops(pixmap: QtGui.QPixmap, target_size: QtCore.QSize) -> tuple[QtGui.QPixmap, QtGui.QPixmap]:
+    """Build (blurred_backdrop, crisp_refract_layer) from one 1/4-res cover crop."""
     tw, th = target_size.width(), target_size.height()
     qimg = (
         pixmap.scaled(
@@ -406,19 +406,27 @@ def _gaussian_blur_backdrop(pixmap: QtGui.QPixmap, target_size: QtCore.QSize) ->
         .convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
     )
     pil_img = Image.frombytes("RGBA", (qimg.width(), qimg.height()), bytes(qimg.constBits()))
-    blurred = pil_img.filter(ImageFilter.GaussianBlur(radius=22))
-    out_qimg = QtGui.QImage(
-        blurred.tobytes("raw", "RGBA"),
-        blurred.width,
-        blurred.height,
-        blurred.width * 4,
-        QtGui.QImage.Format.Format_RGBA8888,
-    )
-    return QtGui.QPixmap.fromImage(out_qimg).scaled(
-        target_size,
-        QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-        QtCore.Qt.TransformationMode.SmoothTransformation,
-    )
+
+    def to_target_pixmap(img_pil: Image.Image) -> QtGui.QPixmap:
+        out_qimg = QtGui.QImage(
+            img_pil.tobytes("raw", "RGBA"),
+            img_pil.width,
+            img_pil.height,
+            img_pil.width * 4,
+            QtGui.QImage.Format.Format_RGBA8888,
+        )
+        scaled = QtGui.QPixmap.fromImage(out_qimg).scaled(
+            target_size,
+            QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            QtCore.Qt.TransformationMode.SmoothTransformation,
+        )
+        bx = max(0, (scaled.width() - tw) // 2)
+        by = max(0, (scaled.height() - th) // 2)
+        return scaled.copy(bx, by, tw, th)
+
+    blurred = to_target_pixmap(pil_img.filter(ImageFilter.GaussianBlur(radius=22)))
+    refract = to_target_pixmap(pil_img.filter(ImageFilter.GaussianBlur(radius=2.2)))
+    return blurred, refract
 
 
 @dataclass
@@ -426,6 +434,7 @@ class FramedPhoto:
     backdrop: QtGui.QPixmap
     fg: QtGui.QPixmap | None = None
     fg_pos: QtCore.QPoint | None = None
+    refract: QtGui.QPixmap | None = None
 
 
 def compose_frame_pixmap(
@@ -443,16 +452,19 @@ def compose_frame_pixmap(
     screen_ratio = tw / max(1, th)
 
     if photo_ratio < 1.0 and screen_ratio > 1.0:
-        bg = QtGui.QPixmap(target_size)
-        bg.fill(QtGui.QColor("#0B0B0E"))
-        bp = QtGui.QPainter(bg)
-        bp.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
-        backdrop = _gaussian_blur_backdrop(pixmap, target_size)
-        bx = max(0, (backdrop.width() - tw) // 2)
-        by = max(0, (backdrop.height() - th) // 2)
-        bp.drawPixmap(0, 0, backdrop, bx, by, tw, th)
-        bp.fillRect(0, 0, tw, th, QtGui.QColor(0, 0, 0, 120))
-        bp.end()
+        backdrop, refract = _build_portrait_backdrops(pixmap, target_size)
+
+        def tint_layer(src: QtGui.QPixmap, dark_alpha: int) -> QtGui.QPixmap:
+            out = QtGui.QPixmap(target_size)
+            out.fill(QtGui.QColor("#0B0B0E"))
+            p = QtGui.QPainter(out)
+            p.drawPixmap(0, 0, src)
+            p.fillRect(0, 0, tw, th, QtGui.QColor(0, 0, 0, dark_alpha))
+            p.end()
+            return out
+
+        bg = tint_layer(backdrop, 120)
+        ref_pix = tint_layer(refract, 48)
 
         fg_raw = pixmap.scaled(
             int(tw * 0.88),
@@ -479,7 +491,7 @@ def compose_frame_pixmap(
 
         fx = (tw - fg_raw.width()) // 2 - pad
         fy = (th - fg_raw.height()) // 2 - pad
-        return FramedPhoto(backdrop=bg, fg=fg_layer, fg_pos=QtCore.QPoint(fx, fy))
+        return FramedPhoto(backdrop=bg, fg=fg_layer, fg_pos=QtCore.QPoint(fx, fy), refract=ref_pix)
 
     scaled = pixmap.scaled(
         target_size,
@@ -504,6 +516,7 @@ _CLOUD_CACHE: dict[tuple[int, int, bool], QtGui.QPixmap] = {}
 _SUN_RAYS_CACHE: QtGui.QPixmap | None = None
 _MOON_CACHE: dict[int, QtGui.QPixmap] = {}
 _MOON_SURFACE: tuple[bytes, bytes] | None = None
+_DROPLET_SPRITES: list[QtGui.QPixmap] | None = None
 
 _NEW_MOON_EPOCH = datetime(2000, 1, 6, 18, 14, tzinfo=timezone.utc)
 _SYNODIC_MONTH = 29.53058867
@@ -770,6 +783,74 @@ def _get_cloud_for_slot(slot: int, cycle: int, storm: bool = False) -> QtGui.QPi
     return pix
 
 
+def _get_droplet_sprites() -> list[QtGui.QPixmap]:
+    """Pre-render subtle transparent glass-lens shading overlays + cast shadows for water beads."""
+    global _DROPLET_SPRITES
+    if _DROPLET_SPRITES is not None:
+        return _DROPLET_SPRITES
+
+    sprites: list[QtGui.QPixmap] = []
+    # Slight round/bottom-heavy water bead variations (no sharp tails)
+    variants = ((0.96, 0.08), (1.00, 0.05), (0.93, 0.10), (0.98, 0.03))
+    sw, sh = 64, 72
+    cx, cy = sw / 2.0, sh * 0.50
+    rx0, ry0 = sw * 0.33, sh * 0.33
+
+    for w_ratio, taper in variants:
+        rgba = bytearray(sw * sh * 4)
+        for y in range(sh):
+            ny = ((y + 0.5) - cy) / ry0
+            row_off = y * sw
+            local_rx = rx0 * w_ratio * max(0.55, 0.96 + taper * ny)
+            for x in range(sw):
+                dx = (x + 0.5) - cx
+                nx = dx / local_rx
+                d2 = nx * nx + ny * ny
+                p = (row_off + x) * 4
+
+                # Soft dark contact shadow anchored right below the bead
+                sh_ny = ny - 0.24
+                sh_d2 = (nx * 0.96) ** 2 + sh_ny * sh_ny
+                if d2 > 1.0 and sh_d2 < 1.32:
+                    sh_a = max(0.0, 1.0 - math.sqrt(sh_d2) / 1.15)
+                    rgba[p] = 2
+                    rgba[p + 1] = 4
+                    rgba[p + 2] = 10
+                    rgba[p + 3] = int(145 * (sh_a ** 1.5))
+                    continue
+
+                if d2 > 1.04:
+                    continue
+
+                d = math.sqrt(d2)
+                edge = max(0.0, min(1.0, (1.02 - d) / 0.07))
+                nz = math.sqrt(max(0.0, 1.0 - min(1.0, d2)))
+
+                # Transparent lens interior: subtle dark top meniscus, tight bottom internal caustic, tiny glint
+                top_shade = max(0.0, -ny) * (0.35 + 0.65 * (d ** 1.4))
+                rim_dark = max(0.0, (d - 0.78) / 0.24) * 0.55
+                caustic = max(0.0, (ny - 0.22) / 0.78) * max(0.0, min(1.0, (d - 0.42) / 0.48))
+                caustic = (caustic ** 1.35) * (1.0 - max(0.0, (d - 0.88) / 0.14))
+                spec_dot = max(0.0, nx * (-0.34) + ny * (-0.38) + nz * 0.86)
+                spec = (spec_dot ** 55) * 1.15
+
+                r_col = min(255, int(6 + 205 * caustic + 255 * spec))
+                g_col = min(255, int(10 + 220 * caustic + 255 * spec))
+                b_col = min(255, int(16 + 240 * caustic + 255 * spec))
+                alpha = min(255, int((14 + 105 * top_shade + 78 * rim_dark + 135 * caustic + 215 * spec) * edge))
+
+                rgba[p] = r_col
+                rgba[p + 1] = g_col
+                rgba[p + 2] = b_col
+                rgba[p + 3] = alpha
+
+        qimg = QtGui.QImage(bytes(rgba), sw, sh, sw * 4, QtGui.QImage.Format.Format_RGBA8888)
+        sprites.append(QtGui.QPixmap.fromImage(qimg))
+
+    _DROPLET_SPRITES = sprites
+    return sprites
+
+
 def _get_sun_rays_pixmap() -> QtGui.QPixmap:
     """Pre-render soft, Gaussian-blurred diagonal volumetric sunbeams with radial fadeout."""
     global _SUN_RAYS_CACHE
@@ -810,6 +891,7 @@ def draw_weather_effects(
     is_night: bool,
     t: float,
     intensity: str = "normal",
+    backdrop: QtGui.QPixmap | None = None,
 ) -> None:
     """Draw generative, layered atmospheric weather effects behind the photo."""
     painter.save()
@@ -987,63 +1069,69 @@ def draw_weather_effects(
             painter.setPen(pen)
             painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x2, y2))
 
-        # Water droplets rolling down glass + tiny condensation beads
-        bead_count = 16 if intensity == "light" else (28 if intensity == "normal" else 36)
-        painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        for u, v, _spd, sz in _EFFECT_SEEDS[50 : 50 + bead_count]:
-            bx, by = u * w, v * h
-            br = (1.6 + 1.8 * sz) * scale_h
-            painter.setBrush(QtGui.QColor(8, 16, 30, 55))
-            painter.drawEllipse(QtCore.QPointF(bx, by + 1.0 * scale_h), br, br * 1.1)
-            painter.setBrush(QtGui.QColor(210, 232, 255, 58))
-            painter.drawEllipse(QtCore.QPointF(bx, by), br, br * 1.1)
-            painter.setBrush(QtGui.QColor(255, 255, 255, 145))
-            painter.drawEllipse(QtCore.QPointF(bx - br * 0.3, by - br * 0.3), br * 0.35, br * 0.35)
+        # Realistic Heartfelt-style water beads on glass (inverted lens refraction + pinned wake beads, no tail lines)
+        drop_sprites = _get_droplet_sprites()
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+        base_op = painter.opacity()
+        ref_brush = QtGui.QBrush(backdrop) if (backdrop is not None and not backdrop.isNull()) else None
 
-        roller_count = 10 if intensity == "light" else (18 if intensity == "normal" else 26)
+        def draw_water_bead(cx: float, cy: float, dw: float, variant_idx: int, op: float = 1.0) -> None:
+            dh = dw * 1.125
+            painter.setOpacity(base_op * op)
+            if ref_brush is not None and dw >= 5.5:
+                # Wide-angle convex ball lens compresses & inverts surrounding sky/ground colors inside the bead
+                xf = QtGui.QTransform()
+                xf.translate(cx, cy)
+                xf.scale(-0.22, -0.22)
+                xf.translate(-cx, -cy)
+                ref_brush.setTransform(xf)
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(ref_brush)
+                painter.drawEllipse(QtCore.QRectF(cx - dw * 0.32, cy - dh * 0.32, dw * 0.64, dh * 0.64))
+            sp = drop_sprites[variant_idx % len(drop_sprites)]
+            painter.drawPixmap(QtCore.QRectF(cx - dw / 2, cy - dh / 2, dw, dh), sp, QtCore.QRectF(sp.rect()))
+
+        # Layer 1: Static condensation mist + clinging beads across the glass
+        mist_count = 45 if intensity == "light" else (85 if intensity == "normal" else 120)
+        for idx, (u, v, _spd, sz) in enumerate(_EFFECT_SEEDS[50 : 50 + mist_count]):
+            bw = (5.0 + 9.0 * (sz ** 1.35)) * scale_h
+            draw_water_bead(u * w, v * h, bw, idx, op=0.86)
+
+        # Layer 2: Stick-slip rolling raindrops distributed cleanly on left/right window flanks + full pane
+        roller_count = 8 if intensity == "light" else (14 if intensity == "normal" else 20)
         r_mult = 1.30 if (is_storm or intensity == "heavy") else (0.78 if intensity == "light" else 1.0)
         for idx, (u, v, speed, sz) in enumerate(_EFFECT_SEEDS[:roller_count]):
-            spd = (0.022 + 0.026 * sz) * speed * r_mult
-            # Subtle stick-slip modulation as drops roll down the pane
-            prog = (v + t * spd + 0.008 * math.sin(t * 2.1 + idx * 1.7)) % 1.18 - 0.09
+            # Spread rollers cleanly across left (0.04..0.30) and right (0.70..0.96) visible flanks plus center
+            flank = idx % 5
+            if flank in (0, 1):
+                col_u = 0.04 + (u * 0.26)
+            elif flank in (2, 3):
+                col_u = 0.70 + (u * 0.26)
+            else:
+                col_u = 0.32 + (u * 0.36)
+            spd = (0.018 + 0.022 * sz) * speed * r_mult
+            # Realistic stick-slip motion down a fixed slightly meandering track
+            prog = (v + t * spd + 0.012 * math.sin(t * 1.8 + idx * 2.1)) % 1.24 - 0.10
+            dx = (col_u + 0.004 * math.sin(prog * 15.0 + idx * 3.1)) * w
             dy = prog * h
-            dx = (u + 0.004 * math.sin(prog * 22.0 + idx * 3.1)) * w
-            rx = (3.4 + 2.6 * sz) * scale_h
-            ry = rx * 1.28
+            dw = (17.5 + 12.5 * sz) * scale_h
 
-            # Fading meandering wet trail behind the rolling drop
-            trail_len = (55.0 + 65.0 * sz) * scale_h
-            trail = QtGui.QPainterPath(QtCore.QPointF(dx, dy))
-            for s_i in range(1, 7):
-                frac = s_i / 6.0
-                py = dy - trail_len * frac
-                pprog = py / max(1.0, float(h))
-                px = (u + 0.004 * math.sin(pprog * 22.0 + idx * 3.1)) * w
-                trail.lineTo(px, py)
-            t_grad = QtGui.QLinearGradient(dx, dy, dx, dy - trail_len)
-            t_grad.setColorAt(0.0, QtGui.QColor(215, 236, 255, 62))
-            t_grad.setColorAt(1.0, QtGui.QColor(215, 236, 255, 0))
-            t_pen = QtGui.QPen(QtGui.QBrush(t_grad), max(1.2, rx * 0.72))
-            t_pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
-            painter.setPen(t_pen)
-            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-            painter.drawPath(trail)
+            # Fixed vertical positions along the glass where detached wake beads cling and fade after the drop passes
+            for k in range(10):
+                sv = (k + 0.25 + 0.5 * _EFFECT_SEEDS[80 + (idx * 7 + k) % 100][0]) / 10.0
+                age = prog - sv
+                if age < 0.0:
+                    age += 1.24
+                if 0.018 < age < 0.38:
+                    fade = 1.0 - (age - 0.018) / 0.362
+                    sx = (col_u + 0.004 * math.sin(sv * 15.0 + idx * 3.1)) * w
+                    sy = sv * h
+                    sbw = dw * (0.28 + 0.12 * ((k + idx) % 3) * 0.5) * (0.55 + 0.45 * fade)
+                    draw_water_bead(sx, sy, sbw, idx + k, op=fade * 0.85)
 
-            # Glassy droplet bead: subtle bottom shadow, refracted lower glow, top-left glint
-            painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(6, 14, 28, 80))
-            painter.drawEllipse(QtCore.QPointF(dx, dy + 1.6 * scale_h), rx * 1.05, ry * 1.05)
-
-            lens = QtGui.QRadialGradient(dx, dy, ry, dx, dy + ry * 0.35)
-            lens.setColorAt(0.0, QtGui.QColor(220, 240, 255, 130))
-            lens.setColorAt(0.65, QtGui.QColor(175, 210, 242, 62))
-            lens.setColorAt(0.95, QtGui.QColor(235, 246, 255, 85))
-            lens.setColorAt(1.0, QtGui.QColor(235, 246, 255, 0))
-            painter.setBrush(lens)
-            painter.drawEllipse(QtCore.QPointF(dx, dy), rx, ry)
-
-            painter.setBrush(QtGui.QColor(255, 255, 255, 185))
-            painter.drawEllipse(QtCore.QPointF(dx - rx * 0.30, dy - ry * 0.32), rx * 0.28, rx * 0.28)
+            draw_water_bead(dx, dy, dw, idx, op=1.0)
+        painter.restore()
     elif kind == "snow":
         flake_count = 48 if intensity == "light" else (95 if intensity == "normal" else 160)
         if intensity == "heavy":
@@ -1609,9 +1697,9 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                 painter.fillRect(0, 0, w, h, QtGui.QColor(4, 8, 18, 100))
             painter.restore()
 
-        def draw_live_weather() -> None:
+        def draw_live_weather(refract_pix: QtGui.QPixmap | None = None) -> None:
             if demo is not None:
-                draw_weather_effects(painter, w, h, demo[0], demo[1], now_t, demo[2])
+                draw_weather_effects(painter, w, h, demo[0], demo[1], now_t, demo[2], backdrop=refract_pix)
             elif self._weather_effects and self._weather is not None:
                 draw_weather_effects(
                     painter,
@@ -1621,13 +1709,14 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                     is_night,
                     now_t,
                     infer_weather_intensity(self._weather.condition),
+                    backdrop=refract_pix,
                 )
 
         if p == 0.0 or self._scaled_next is None:
             if self._scaled_current is not None:
                 draw_backdrop(self._scaled_current, apply_kb=True)
                 if self._scaled_current.fg is not None:
-                    draw_live_weather()
+                    draw_live_weather(self._scaled_current.refract or self._scaled_current.backdrop)
                     if self._scaled_current.fg_pos is not None:
                         painter.drawPixmap(self._scaled_current.fg_pos, self._scaled_current.fg)
         else:
@@ -1680,7 +1769,12 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                 or self._scaled_next.fg is not None
             )
             if has_portrait:
-                draw_live_weather()
+                ref_pix = (
+                    (self._scaled_next.refract or self._scaled_next.backdrop)
+                    if self._scaled_next.fg is not None
+                    else (self._scaled_current.refract or self._scaled_current.backdrop if self._scaled_current else None)
+                )
+                draw_live_weather(ref_pix)
 
             # C. Foreground portrait photos clipped cleanly to their side of the wave
             if self._scaled_current is not None and self._scaled_current.fg is not None and self._scaled_current.fg_pos is not None:
