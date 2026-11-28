@@ -116,6 +116,62 @@ def test_moon_phase() -> None:
     assert abs(frame.compute_moon_phase(q1) - 0.25) < 1e-4
 
 
+def test_real_sky_stars_and_shooting_stars() -> None:
+    t0 = datetime(2026, 11, 28, 15, 10, tzinfo=timezone.utc)
+    north = frame.project_visible_stars(45.0, 0.0, t0, 1920, 1080)
+    south = frame.project_visible_stars(-45.0, 0.0, t0, 1920, 1080)
+    assert len(north) >= 15 and len(south) >= 15
+    # Polaris is always near 45 deg altitude in northern sky, absent in deep southern sky
+    assert any(abs(s[2] - 45.0) < 2.0 for s in north)
+    assert not any(abs(s[2] - 45.0) < 2.0 and s[3] == 1.98 for s in south)
+    # Shooting stars randomize across epochs
+    s1 = frame.shooting_star_state(1, 1920, 1080)
+    s2 = frame.shooting_star_state(2, 1920, 1080)
+    assert (s1[0], s1[1]) != (s2[0], s2[1])
+
+    # Overhead ADS-B flight parsing: ignores ground/low traffic and sorts closest-first
+    payload = {
+        "ac": [
+            {"flight": "GND1", "alt_baro": "ground", "lat": 13.0, "lon": 77.6},
+            {"flight": "FAR99", "t": "B77W", "alt_baro": 36000, "gs": 480.0, "track": 290.0, "lat": 13.4, "lon": 77.9},
+            {"flight": "NEAR12 ", "t": "A21N", "alt_baro": 9200, "gs": 280.0, "track": 135.0, "lat": 13.05, "lon": 77.66},
+        ]
+    }
+    flights = frame.parse_adsb_flights(payload, 12.98, 77.64, fetched_mono=10.0)
+    assert [f.callsign for f in flights] == ["NEAR12", "FAR99"]
+    assert flights[0].ac_type == "A21N" and flights[0].alt_ft == 9200
+
+
+def test_hover_settings_and_save_config() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = frame.QtWidgets.QApplication.instance() or frame.QtWidgets.QApplication([])
+    assert app is not None
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = Path(tmp) / "config.json"
+        cfg_path.write_text(json.dumps({"immich_api_key": "keep_secret", "weather_effects": True}), encoding="utf-8")
+        cfg = frame.load_config(cfg_path)
+        win = frame.PhotoFrameWindow(cfg, windowed=True, config_path=cfg_path)
+        win._clock_timer.stop()
+        win._photo_timer.stop()
+        win._kb_timer.stop()
+        win._weather_timer.stop()
+        win._flight_timer.stop()
+        win.resize(1280, 720)
+        win._toggle_settings_panel()
+        assert win._settings_panel is not None and not win._settings_panel.isHidden()
+        win._toggle_option("show_flights")
+        assert win._show_flights is False
+        win._toggle_option("show_captions")
+        assert win._show_captions is False
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved["immich_api_key"] == "keep_secret"
+        assert saved["show_flights"] is False
+        assert saved["show_captions"] is False
+        win._toggle_settings_panel(force_close=True)
+        assert win._settings_panel.isHidden()
+        win.close()
+
+
 if __name__ == "__main__":
     test_load_config_creates_template_and_applies_env()
     test_parse_open_meteo_next_five_days()
@@ -124,4 +180,6 @@ if __name__ == "__main__":
     test_caption_and_night_hours()
     test_sunrise_sunset_day_night()
     test_moon_phase()
+    test_real_sky_stars_and_shooting_stars()
+    test_hover_settings_and_save_config()
     print("All tests passed.")

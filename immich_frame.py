@@ -43,6 +43,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "night_end": "07:00",
     "night_power_off": True,
     "weather_effects": True,
+    "show_flights": True,
+    "show_weather_card": True,
+    "show_captions": True,
 }
 
 # WMO Weather interpretation codes -> (label, icon_kind)
@@ -95,6 +98,20 @@ class WeatherData:
     forecast: list[DayForecast]
     sunrise: dt_time | None = None
     sunset: dt_time | None = None
+    lat: float | None = None
+    lon: float | None = None
+
+
+@dataclass
+class AircraftState:
+    callsign: str
+    ac_type: str
+    lat: float
+    lon: float
+    alt_ft: int
+    gs_kt: float
+    track_deg: float
+    fetched_mono: float
 
 
 def map_wmo(code: int) -> tuple[str, str]:
@@ -128,9 +145,27 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         val = os.environ.get(env_key)
         if val:
             cfg[cfg_key] = caster(val)
-
     cfg["immich_url"] = str(cfg["immich_url"]).rstrip("/")
     return cfg
+
+
+def save_config(path: Path, cfg: dict[str, Any]) -> None:
+    """Persist user config cleanly while preserving existing keys and restricted permissions."""
+    existing: dict[str, Any] = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                existing = data
+        except Exception:
+            pass
+    existing.update(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(tmp, 0o600)
+    tmp.replace(path)
 
 
 def _parse_iso_time(raw: Any) -> dt_time | None:
@@ -242,7 +277,73 @@ def fetch_weather(cfg: dict[str, Any], session: requests.Session) -> WeatherData
         params["temperature_unit"] = "fahrenheit"
     resp = session.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=10)
     resp.raise_for_status()
-    return parse_open_meteo(resp.json(), city)
+    data = parse_open_meteo(resp.json(), city)
+    data.lat = lat
+    data.lon = lon
+    return data
+
+
+def parse_adsb_flights(
+    payload: dict[str, Any],
+    center_lat: float,
+    center_lon: float,
+    fetched_mono: float,
+    limit: int = 6,
+) -> list[AircraftState]:
+    """Extract sorted airborne aircraft with callsigns from an ADSB.lol JSON payload."""
+    cos_lat = max(0.1, math.cos(math.radians(center_lat)))
+    found: list[tuple[float, AircraftState]] = []
+    for ac in payload.get("ac") or []:
+        alt = ac.get("alt_baro")
+        lat = ac.get("lat")
+        lon = ac.get("lon")
+        callsign = str(ac.get("flight") or "").strip()
+        if (
+            not callsign
+            or not isinstance(alt, (int, float))
+            or alt < 1500
+            or not isinstance(lat, (int, float))
+            or not isinstance(lon, (int, float))
+        ):
+            continue
+        gs = float(ac["gs"]) if isinstance(ac.get("gs"), (int, float)) else 260.0
+        trk = float(ac["track"]) if isinstance(ac.get("track"), (int, float)) else 0.0
+        ac_type = str(ac.get("t") or "").strip()
+        dist = math.hypot((lat - center_lat) * 60.0, (lon - center_lon) * 60.0 * cos_lat)
+        found.append((
+            dist,
+            AircraftState(
+                callsign=callsign,
+                ac_type=ac_type,
+                lat=float(lat),
+                lon=float(lon),
+                alt_ft=int(alt),
+                gs_kt=gs,
+                track_deg=trk,
+                fetched_mono=fetched_mono,
+            ),
+        ))
+    found.sort(key=lambda item: item[0])
+    return [item[1] for item in found[:limit]]
+
+
+_FLIGHT_RADIUS_NM = 15.0
+
+
+def fetch_overhead_flights(
+    cfg: dict[str, Any],
+    session: requests.Session,
+    loc: tuple[float, float] | None = None,
+) -> list[AircraftState]:
+    """Fetch live overhead aircraft within visual range (15 NM) from ADSB.lol (no API key required)."""
+    lat, lon = loc if loc is not None else resolve_location(cfg, session)[:2]
+    resp = session.get(
+        f"https://api.adsb.lol/v2/point/{lat:.4f}/{lon:.4f}/{int(_FLIGHT_RADIUS_NM)}",
+        headers={"User-Agent": "immich-frame/1.0"},
+        timeout=8,
+    )
+    resp.raise_for_status()
+    return parse_adsb_flights(resp.json(), lat, lon, time_mod.monotonic())
 
 
 def extract_asset_ids(payload: Any) -> list[str]:
@@ -517,6 +618,107 @@ _SUN_RAYS_CACHE: QtGui.QPixmap | None = None
 _MOON_CACHE: dict[int, QtGui.QPixmap] = {}
 _MOON_SURFACE: tuple[bytes, bytes] | None = None
 _DROPLET_SPRITES: list[QtGui.QPixmap] | None = None
+
+# Verified J2000 bright stars: (ra_hours, dec_deg, vmag, (r, g, b))
+_BRIGHT_STARS: tuple[tuple[float, float, float, tuple[int, int, int]], ...] = (
+    (6.7525, -16.716, -1.46, (208, 228, 255)),   # Sirius
+    (6.3992, -52.696, -0.74, (245, 248, 255)),   # Canopus
+    (14.6600, -60.836, -0.27, (255, 244, 224)),  # Rigil Kentaurus
+    (14.2611, 19.183, -0.05, (255, 214, 165)),   # Arcturus
+    (18.6156, 38.784, 0.03, (205, 226, 255)),    # Vega
+    (5.2781, 45.998, 0.08, (255, 242, 208)),     # Capella
+    (5.2422, -8.202, 0.12, (188, 216, 255)),     # Rigel
+    (7.6550, 5.225, 0.34, (248, 248, 245)),      # Procyon
+    (1.6286, -57.237, 0.45, (192, 220, 255)),    # Achernar
+    (5.9194, 7.407, 0.50, (255, 194, 148)),      # Betelgeuse
+    (14.0636, -60.373, 0.61, (190, 218, 255)),   # Hadar
+    (19.8464, 8.868, 0.77, (235, 244, 255)),     # Altair
+    (12.4433, -63.099, 0.77, (188, 216, 255)),   # Acrux
+    (4.5986, 16.509, 0.85, (255, 204, 156)),     # Aldebaran
+    (13.4200, -11.161, 0.98, (188, 216, 255)),   # Spica
+    (16.4900, -26.432, 1.06, (255, 190, 145)),   # Antares
+    (7.7553, 28.026, 1.14, (255, 224, 180)),     # Pollux
+    (22.9608, -29.622, 1.17, (224, 238, 255)),   # Fomalhaut
+    (20.6906, 45.280, 1.25, (238, 245, 255)),    # Deneb
+    (12.7953, -59.689, 1.25, (188, 216, 255)),   # Mimosa
+    (10.1395, 11.967, 1.36, (198, 222, 255)),    # Regulus
+    (6.9772, -28.972, 1.50, (190, 218, 255)),    # Adhara
+    (7.5767, 31.888, 1.58, (236, 244, 255)),     # Castor
+    (17.5601, -37.104, 1.63, (190, 218, 255)),   # Shaula
+    (12.5194, -57.113, 1.64, (255, 200, 152)),   # Gacrux
+    (5.4189, 6.350, 1.64, (190, 218, 255)),      # Bellatrix
+    (5.4383, 28.608, 1.65, (198, 222, 255)),     # Elnath
+    (5.6036, -1.202, 1.69, (188, 216, 255)),     # Alnilam
+    (5.6793, -1.943, 1.77, (188, 216, 255)),     # Alnitak
+    (12.9005, 55.960, 1.77, (235, 244, 255)),    # Alioth
+    (3.4054, 49.864, 1.79, (252, 246, 228)),     # Mirfak
+    (18.4029, -34.385, 1.79, (218, 234, 255)),   # Kaus Australis
+    (11.0621, 61.751, 1.79, (255, 226, 184)),    # Dubhe
+    (13.7923, 49.313, 1.86, (194, 220, 255)),    # Alkaid
+    (2.5303, 89.264, 1.98, (252, 246, 226)),     # Polaris
+    (9.4598, -8.659, 1.99, (255, 210, 162)),     # Alphard
+    (2.1196, 23.463, 2.01, (255, 222, 178)),     # Hamal
+    (3.1361, 40.956, 2.09, (198, 222, 255)),     # Algol
+    (11.8177, 14.572, 2.14, (236, 244, 255)),    # Denebola
+    (5.5334, -0.299, 2.23, (188, 216, 255)),     # Mintaka
+    (13.3988, 54.925, 2.23, (236, 244, 255)),    # Mizar
+    (0.6751, 56.537, 2.24, (255, 222, 178)),     # Schedar
+    (0.1530, 59.150, 2.28, (250, 246, 230)),     # Caph
+    (11.0307, 56.383, 2.37, (236, 244, 255)),    # Merak
+    (21.7364, 9.875, 2.38, (255, 216, 168)),     # Enif
+    (11.8972, 53.695, 2.44, (236, 244, 255)),    # Phecda
+    (23.0794, 15.205, 2.49, (220, 236, 255)),    # Markab
+)
+
+
+def project_visible_stars(
+    lat: float,
+    lon: float,
+    now_utc: datetime,
+    w: int,
+    h: int,
+) -> list[tuple[float, float, float, float, tuple[int, int, int]]]:
+    """Project real catalog stars above the horizon at (lat, lon, now_utc) into (x, y, alt_deg, vmag, rgb)."""
+    utc = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    days = (utc - datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)).total_seconds() / 86400.0
+    gmst_deg = (280.46061837 + 360.98564736629 * days) % 360.0
+    lst_deg = (gmst_deg + lon) % 360.0
+    lat_r = math.radians(lat)
+    cos_lat = max(1e-6, math.cos(lat_r))
+    sky_rx, sky_ry = w * 0.47, h * 0.32
+    cx, cy = w * 0.5, h * 0.35
+
+    visible: list[tuple[float, float, float, float, tuple[int, int, int]]] = []
+    for ra_h, dec_deg, vmag, rgb in _BRIGHT_STARS:
+        ha = math.radians((lst_deg - ra_h * 15.0) % 360.0)
+        dec_r = math.radians(dec_deg)
+        sin_alt = math.sin(lat_r) * math.sin(dec_r) + cos_lat * math.cos(dec_r) * math.cos(ha)
+        alt_deg = math.degrees(math.asin(max(-1.0, min(1.0, sin_alt))))
+        if alt_deg <= 2.0:
+            continue
+        cos_alt = max(1e-6, math.cos(math.radians(alt_deg)))
+        sin_az = -math.cos(dec_r) * math.sin(ha) / cos_alt
+        cos_az = (math.sin(dec_r) - math.sin(lat_r) * sin_alt) / (cos_lat * cos_alt)
+        zen_frac = (90.0 - alt_deg) / 90.0
+        # Full-hemisphere sky dome fits all stars from zenith (alt=90) to horizon (alt=2) cleanly in upper sky
+        sx = cx - sky_rx * zen_frac * sin_az
+        sy = cy - sky_ry * zen_frac * cos_az
+        visible.append((sx, sy, alt_deg, vmag, rgb))
+    return visible
+
+
+def shooting_star_state(epoch: int, w: int, h: int) -> tuple[float, float, float, float, float, float]:
+    """Return deterministic-per-cycle random (x0, y0, dx, dy, delay_s, dur_s) for a meteor epoch."""
+    rng = random.Random(epoch * 7919 + 104729)
+    left_flank = rng.random() < 0.5
+    x0 = w * (rng.uniform(0.06, 0.32) if left_flank else rng.uniform(0.66, 0.94))
+    y0 = h * rng.uniform(0.04, 0.34)
+    sign_x = 1.0 if (left_flank and rng.random() < 0.65) or (not left_flank and rng.random() < 0.35) else -1.0
+    ang = math.radians(rng.uniform(22.0, 55.0))
+    dist = max(w, h) * rng.uniform(0.12, 0.22)
+    dx = sign_x * dist * math.cos(ang)
+    dy = dist * math.sin(ang)
+    return x0, y0, dx, dy, rng.uniform(0.5, 4.5), rng.uniform(0.55, 0.90)
 
 _NEW_MOON_EPOCH = datetime(2000, 1, 6, 18, 14, tzinfo=timezone.utc)
 _SYNODIC_MONTH = 29.53058867
@@ -892,6 +1094,9 @@ def draw_weather_effects(
     t: float,
     intensity: str = "normal",
     backdrop: QtGui.QPixmap | None = None,
+    location: tuple[float, float] | None = None,
+    now_utc: datetime | None = None,
+    flights: list[AircraftState] | None = None,
 ) -> None:
     """Draw generative, layered atmospheric weather effects behind the photo."""
     painter.save()
@@ -927,36 +1132,61 @@ def draw_weather_effects(
         sky.setColorAt(1.0, QtGui.QColor(6, 12, 34, 0))
         painter.fillRect(0, 0, w, int(h * 0.56), sky)
 
-        for idx, (u, v, speed, sz) in enumerate(_EFFECT_SEEDS[:count]):
-            twinkle = 0.30 + 0.70 * (0.5 + 0.5 * math.sin(t * (1.2 + speed * 2.2) + u * 23.0))
-            sx, sy = u * w, v * h * 0.68
-            r = (1.2 + 1.6 * sz) * scale_h
-            alpha = int(235 * twinkle * opacity)
-            if idx < 14:
-                draw_soft_orb(sx, sy, r * 3.2, QtGui.QColor(215, 232, 255, int(alpha * 0.40)))
+        # Faint ambient background starfield (keeps sky lush beyond top-magnitude catalog)
+        faint_n = max(16, count // 2)
+        for idx, (u, v, speed, sz) in enumerate(_EFFECT_SEEDS[:faint_n]):
+            twinkle = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * (1.1 + speed * 1.8) + u * 23.0))
+            sx, sy = u * w, v * h * 0.66
+            r = (0.7 + 0.75 * sz) * scale_h
+            alpha = int(125 * twinkle * opacity)
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(248, 250, 255, alpha))
+            painter.setBrush(QtGui.QColor(228, 236, 255, alpha))
             painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
-            if idx < 10 and opacity > 0.6:
-                arm = (6.5 + 4.5 * sz) * scale_h * twinkle
-                painter.setPen(QtGui.QPen(QtGui.QColor(255, 252, 240, int(alpha * 0.72)), 1.1 * scale_h))
-                painter.drawLine(QtCore.QPointF(sx - arm, sy), QtCore.QPointF(sx + arm, sy))
-                painter.drawLine(QtCore.QPointF(sx, sy - arm), QtCore.QPointF(sx, sy + arm))
+
+        # Actual sky stars currently above the horizon for the user's (lat, lon)
+        if location is not None:
+            utc_t = now_utc or datetime.now(timezone.utc)
+            real_stars = project_visible_stars(location[0], location[1], utc_t, w, h)
+            max_real = max(12, count)
+            for idx, (sx, sy, alt_deg, vmag, rgb) in enumerate(real_stars[:max_real]):
+                mag_w = max(0.28, min(1.35, (2.7 - vmag) / 2.6))
+                extinct = 0.45 + 0.55 * min(1.0, alt_deg / 30.0)
+                twinkle = 0.55 + 0.45 * math.sin(t * (1.3 + (idx % 5) * 0.45) + sx * 0.03)
+                r = (1.1 + 1.55 * mag_w) * scale_h
+                alpha = int(min(250, 240 * min(1.0, 0.45 + 0.55 * mag_w) * extinct * twinkle * opacity))
+                col = QtGui.QColor(rgb[0], rgb[1], rgb[2], alpha)
+                if vmag <= 1.25:
+                    draw_soft_orb(sx, sy, r * 3.4, QtGui.QColor(rgb[0], rgb[1], rgb[2], int(alpha * 0.42)))
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(col)
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
+                if vmag <= 0.85 and opacity > 0.6:
+                    arm = (6.0 + 4.0 * mag_w) * scale_h * (0.75 + 0.25 * twinkle)
+                    painter.setPen(QtGui.QPen(QtGui.QColor(rgb[0], rgb[1], rgb[2], int(alpha * 0.72)), 1.05 * scale_h))
+                    painter.drawLine(QtCore.QPointF(sx - arm, sy), QtCore.QPointF(sx + arm, sy))
+                    painter.drawLine(QtCore.QPointF(sx, sy - arm), QtCore.QPointF(sx, sy + arm))
 
         if opacity > 0.7:
-            cycle = t % 12.0
-            if cycle < 0.75:
-                p = cycle / 0.75
-                sx = w * (0.28 - 0.18 * p)
-                sy = h * (0.06 + 0.14 * p)
-                alpha = int(220 * math.sin(p * math.pi))
-                grad = QtGui.QLinearGradient(sx, sy, sx + 75 * scale_h, sy - 38 * scale_h)
+            period = 9.0
+            epoch = int(t // period)
+            local_t = t - epoch * period
+            x0, y0, dx, dy, delay_s, dur_s = shooting_star_state(epoch, w, h)
+            if delay_s <= local_t < delay_s + dur_s:
+                p = (local_t - delay_s) / dur_s
+                hx = x0 + dx * p
+                hy = y0 + dy * p
+                tail_len = 85.0 * scale_h
+                vec_len = max(1.0, math.hypot(dx, dy))
+                tx = hx - (dx / vec_len) * tail_len
+                ty = hy - (dy / vec_len) * tail_len
+                alpha = int(230 * math.sin(p * math.pi))
+                grad = QtGui.QLinearGradient(hx, hy, tx, ty)
                 grad.setColorAt(0.0, QtGui.QColor(255, 252, 245, alpha))
-                grad.setColorAt(1.0, QtGui.QColor(255, 252, 245, 0))
-                pen = QtGui.QPen(QtGui.QBrush(grad), 2.0 * scale_h)
+                grad.setColorAt(1.0, QtGui.QColor(210, 232, 255, 0))
+                pen = QtGui.QPen(QtGui.QBrush(grad), 2.1 * scale_h)
                 pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
-                painter.drawLine(QtCore.QPointF(sx, sy), QtCore.QPointF(sx + 75 * scale_h, sy - 38 * scale_h))
+                painter.drawLine(QtCore.QPointF(hx, hy), QtCore.QPointF(tx, ty))
 
         # Drawn after stars (so stars stay behind the solid moon disc) and before clouds.
         if with_moon:
@@ -976,7 +1206,7 @@ def draw_weather_effects(
             painter.drawPixmap(int(mx - moon_d / 2), int(my - moon_d / 2), int(moon_d), int(moon_d), moon_pix)
             painter.restore()
 
-    def draw_clouds(density: str = "full", storm: bool = False) -> None:
+    def draw_clouds(density: str = "full", storm: bool = False, layer: str = "all") -> None:
         if density == "partly":
             slots = (
                 (0.10, 0.03, 0.36, 10.0, 0.58),
@@ -1006,18 +1236,24 @@ def draw_weather_effects(
             )
             haze_alpha = 48 if storm else 40
 
-        top_haze = QtGui.QLinearGradient(0, 0, 0, h * 0.46)
-        if storm:
-            haze_col = QtGui.QColor(110, 124, 150, haze_alpha)
-        elif is_night:
-            haze_col = QtGui.QColor(14, 24, 52, min(90, haze_alpha + 42))
-        else:
-            haze_col = QtGui.QColor(210, 225, 245, haze_alpha)
-        top_haze.setColorAt(0.0, haze_col)
-        top_haze.setColorAt(1.0, QtGui.QColor(haze_col.red(), haze_col.green(), haze_col.blue(), 0))
-        painter.fillRect(0, 0, w, int(h * 0.46), top_haze)
+        if layer != "front":
+            top_haze = QtGui.QLinearGradient(0, 0, 0, h * 0.46)
+            if storm:
+                haze_col = QtGui.QColor(110, 124, 150, haze_alpha)
+            elif is_night:
+                haze_col = QtGui.QColor(14, 24, 52, min(90, haze_alpha + 42))
+            else:
+                haze_col = QtGui.QColor(210, 225, 245, haze_alpha)
+            top_haze.setColorAt(0.0, haze_col)
+            top_haze.setColorAt(1.0, QtGui.QColor(haze_col.red(), haze_col.green(), haze_col.blue(), 0))
+            painter.fillRect(0, 0, w, int(h * 0.46), top_haze)
 
+        split_idx = max(1, (len(slots) * 2) // 3)
         for slot, (sx, yf, wf, spd, op) in enumerate(slots):
+            if layer == "back" and slot >= split_idx:
+                continue
+            if layer == "front" and slot < split_idx:
+                continue
             cw = int(w * wf)
             ch = int(cw * (240.0 / 560.0))
             span = w + cw + 160
@@ -1029,6 +1265,100 @@ def draw_weather_effects(
             painter.save()
             painter.setOpacity(op * (0.72 if is_night and not storm else 1.0))
             painter.drawPixmap(cx, cy, cw, ch, sp)
+            painter.restore()
+
+    def draw_planes(opacity: float = 1.0) -> None:
+        if not flights or location is None:
+            return
+        obs_lat, obs_lon = location
+        cos_lat = max(0.1, math.cos(math.radians(obs_lat)))
+        for idx, ac in enumerate(flights):
+            dt_s = max(0.0, min(45.0, t - ac.fetched_mono))
+            move_nm = ac.gs_kt * (dt_s / 3600.0)
+            trk_r = math.radians(ac.track_deg)
+            d_north = (ac.lat - obs_lat) * 60.0 + move_nm * math.cos(trk_r)
+            d_east = (ac.lon - obs_lon) * 60.0 * cos_lat + move_nm * math.sin(trk_r)
+            px = w * 0.5 + (d_east / _FLIGHT_RADIUS_NM) * (w * 0.46)
+            py = h * 0.34 - (d_north / _FLIGHT_RADIUS_NM) * (h * 0.31)
+            if not (-30.0 <= px <= w + 30.0 and -30.0 <= py <= h * 0.72):
+                continue
+
+            # Wispy expanding ice-crystal contrails: tight pinch near nozzles -> turbulent diffused wake
+            trail_len = (175.0 if ac.alt_ft >= 15000 else 105.0) * scale_h
+            bx, by = -math.sin(trk_r), math.cos(trk_r)
+            perp_x, perp_y = math.cos(trk_r), math.sin(trk_r)
+            base_c = (210, 226, 248) if is_night else (255, 255, 255)
+            core_a = int((95 if is_night else 145) * opacity)
+            painter.save()
+            for eng_sign in (-1.0, 1.0):
+                side = eng_sign * 2.4 * scale_h
+                sx = px + perp_x * side + bx * 4.5 * scale_h
+                sy = py + perp_y * side + by * 4.5 * scale_h
+                # Tight hot-exhaust core over first 28% of trail
+                cx_end = sx + bx * trail_len * 0.28
+                cy_end = sy + by * trail_len * 0.28
+                cg = QtGui.QLinearGradient(sx, sy, cx_end, cy_end)
+                cg.setColorAt(0.0, QtGui.QColor(*base_c, core_a))
+                cg.setColorAt(1.0, QtGui.QColor(*base_c, 0))
+                cp = QtGui.QPen(QtGui.QBrush(cg), max(0.9, 1.4 * scale_h))
+                cp.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+                painter.setPen(cp)
+                painter.drawLine(QtCore.QPointF(sx, sy), QtCore.QPointF(cx_end, cy_end))
+
+                # Seamless expanding wispy vapor plume drifting downwind with wake-vortex spread
+                for k in range(24):
+                    frac = (k + 0.5) / 24.0
+                    drift = (
+                        math.sin(frac * 8.5 + t * 0.45 + idx * 1.9 + eng_sign * 0.7)
+                        * (frac ** 1.35)
+                        * 5.5
+                        * scale_h
+                    )
+                    spread = side * (1.0 + 1.45 * frac) + drift
+                    wx = px + perp_x * spread + bx * (4.5 * scale_h + trail_len * frac)
+                    wy = py + perp_y * spread + by * (4.5 * scale_h + trail_len * frac)
+                    wr = (3.2 + 7.2 * (frac ** 0.85)) * scale_h
+                    wa = int((28 if is_night else 44) * ((1.0 - frac) ** 1.65) * opacity)
+                    if wa > 1:
+                        draw_soft_orb(wx, wy, wr, QtGui.QColor(*base_c, wa))
+
+            # Distant swept-wing airframe: dark moonlit fuselage at night, sunlit silver by day
+            painter.translate(px, py)
+            painter.rotate(ac.track_deg)
+            ps = 8.2 * scale_h
+            jet = QtGui.QPolygonF([
+                QtCore.QPointF(0.0, -ps),
+                QtCore.QPointF(ps * 0.16, -ps * 0.25),
+                QtCore.QPointF(ps * 0.95, ps * 0.25),
+                QtCore.QPointF(ps * 0.95, ps * 0.42),
+                QtCore.QPointF(ps * 0.16, ps * 0.20),
+                QtCore.QPointF(ps * 0.12, ps * 0.72),
+                QtCore.QPointF(ps * 0.42, ps * 0.92),
+                QtCore.QPointF(0.0, ps * 0.80),
+                QtCore.QPointF(-ps * 0.42, ps * 0.92),
+                QtCore.QPointF(-ps * 0.12, ps * 0.72),
+                QtCore.QPointF(-ps * 0.16, ps * 0.20),
+                QtCore.QPointF(-ps * 0.95, ps * 0.42),
+                QtCore.QPointF(-ps * 0.95, ps * 0.25),
+                QtCore.QPointF(-ps * 0.16, -ps * 0.25),
+            ])
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            body_col = QtGui.QColor(96, 112, 138, int(215 * opacity)) if is_night else QtGui.QColor(242, 246, 252, int(230 * opacity))
+            painter.setBrush(body_col)
+            painter.drawPolygon(jet)
+
+            if is_night:
+                # Atmospheric light blooms: wingtip red/green nav, double-flash white strobes, ~1Hz red beacon
+                nr = max(2.2, 4.2 * scale_h)
+                draw_soft_orb(-ps * 0.92, ps * 0.34, nr, QtGui.QColor(255, 72, 62, int(210 * opacity)))
+                draw_soft_orb(ps * 0.92, ps * 0.34, nr, QtGui.QColor(52, 215, 96, int(210 * opacity)))
+                beacon = max(0.0, math.sin(t * 6.2 + idx * 1.7)) ** 4
+                if beacon > 0.08:
+                    draw_soft_orb(0.0, ps * 0.22, nr * 1.25, QtGui.QColor(255, 65, 50, int(235 * beacon * opacity)))
+                st_ph = (t * 0.85 + idx * 0.37) % 1.0
+                if st_ph < 0.06 or 0.13 <= st_ph < 0.19:
+                    draw_soft_orb(-ps * 0.92, ps * 0.34, nr * 1.6, QtGui.QColor(255, 255, 255, int(245 * opacity)))
+                    draw_soft_orb(ps * 0.92, ps * 0.34, nr * 1.6, QtGui.QColor(255, 255, 255, int(245 * opacity)))
             painter.restore()
 
     if kind in ("rain", "storm"):
@@ -1169,21 +1499,27 @@ def draw_weather_effects(
             painter.scale(1.0, ry / max(1.0, rx))
             painter.drawEllipse(QtCore.QPointF(0, 0), rx, rx)
             painter.restore()
+        draw_planes(opacity=0.65)
     elif kind == "sun":
         if is_night:
             draw_stars(count=85, opacity=1.0, with_moon=True)
         else:
             draw_sun_glow(strength=1.0)
+        draw_planes(opacity=1.0)
     elif kind == "partly":
         if is_night:
             draw_stars(count=60, opacity=0.85, with_moon=True)
         else:
             draw_sun_glow(strength=0.68)
-        draw_clouds(density="partly", storm=False)
+        draw_clouds(density="partly", storm=False, layer="back")
+        draw_planes(opacity=0.95)
+        draw_clouds(density="partly", storm=False, layer="front")
     else:
         if is_night:
             draw_stars(count=35, opacity=0.48, with_moon=True)
-        draw_clouds(density="full", storm=False)
+        draw_clouds(density="full", storm=False, layer="back")
+        draw_planes(opacity=0.88)
+        draw_clouds(density="full", storm=False, layer="front")
 
     painter.restore()
 
@@ -1290,21 +1626,37 @@ class PhotoFrameWindow(QtWidgets.QWidget):
     photo_ready = QtCore.Signal(QtGui.QImage, object, str)
     prefetch_ready = QtCore.Signal(QtGui.QImage, object, str)
     weather_ready = QtCore.Signal(object)
+    flights_ready = QtCore.Signal(object)
     status_ready = QtCore.Signal(str)
 
-    def __init__(self, cfg: dict[str, Any], target_screen_name: str = "", windowed: bool = False) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        target_screen_name: str = "",
+        windowed: bool = False,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
+        self._config_path = config_path
         self._target_screen_name = target_screen_name
         self._windowed = windowed
         self._night_mode = False
         self._output_disabled = False
         self._weather_effects = bool(cfg.get("weather_effects", True))
+        self._show_flights = bool(cfg.get("show_flights", True))
+        self._show_weather_card = bool(cfg.get("show_weather_card", True))
+        self._show_captions = bool(cfg.get("show_captions", True))
+        self._hover_settings = False
+        self._settings_alpha = 0.0
+        self._settings_panel: QtWidgets.QFrame | None = None
+        self._setting_controls: dict[str, QtWidgets.QPushButton] = {}
         self._demo_idx = -1
         self._demo_toast_timer = QtCore.QTimer(self)
         self._demo_toast_timer.setSingleShot(True)
         self._demo_toast_timer.timeout.connect(self._clear_demo_toast)
         self.setWindowTitle("Immich Frame")
+        self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.CursorShape.BlankCursor)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
@@ -1323,6 +1675,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         self._prefetched: tuple[QtGui.QImage, tuple[float, float] | None, str] | None = None
 
         self._weather: WeatherData | None = None
+        self._flights: list[AircraftState] = []
         self._status_msg = ""
         self._asset_queue: list[str] = []
         self._lock = threading.Lock()
@@ -1341,6 +1694,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         self.photo_ready.connect(self._on_photo_ready)
         self.prefetch_ready.connect(self._on_prefetch_ready)
         self.weather_ready.connect(self._on_weather_ready)
+        self.flights_ready.connect(self._on_flights_ready)
         self.status_ready.connect(self._on_status_ready)
 
         self._fade_anim = QtCore.QVariantAnimation(self)
@@ -1366,7 +1720,12 @@ class PhotoFrameWindow(QtWidgets.QWidget):
 
         self._weather_timer = QtCore.QTimer(self)
         self._weather_timer.timeout.connect(self.request_weather)
-        self._weather_timer.start(5 * 60 * 1000)
+        # Retry every 15s until initial weather succeeds, then _on_weather_ready slows to 5 min
+        self._weather_timer.start(15 * 1000)
+
+        self._flight_timer = QtCore.QTimer(self)
+        self._flight_timer.timeout.connect(self.request_flights)
+        self._flight_timer.start(25 * 1000)
 
         if not self._immich:
             self._status_msg = (
@@ -1377,6 +1736,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
 
         if not self._is_night_now():
             self.request_weather()
+            self.request_flights()
         QtCore.QTimer.singleShot(200, self._on_clock_tick)
 
     def _is_night_now(self) -> bool:
@@ -1500,17 +1860,229 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         self.request_weather()
         self.update()
 
+    def _settings_btn_rect(self) -> QtCore.QRectF:
+        w, h = self.width(), self.height()
+        margin_x = max(36, int(w * 0.036))
+        margin_y = max(32, int(h * 0.042))
+        scale = max(0.75, min(1.35, h / 1080.0))
+        s = 38.0 * scale
+        return QtCore.QRectF(w - margin_x - s, margin_y, s, s)
+
+    def _in_settings_hover_zone(self, pos: QtCore.QPointF) -> bool:
+        rect = self._settings_btn_rect()
+        return rect.adjusted(-54, -22, 26, 36).contains(pos)
+
+    def _persist_cfg(self, **updates: Any) -> None:
+        self.cfg.update(updates)
+        try:
+            save_config(self._config_path, updates)
+        except Exception as exc:
+            print(f"Config save failed: {exc}", file=sys.stderr)
+
+    def _toggle_option(self, key: str) -> None:
+        val = not bool(self.cfg.get(key, True))
+        self._persist_cfg(**{key: val})
+        if key == "weather_effects":
+            self._weather_effects = val
+        elif key == "show_flights":
+            self._show_flights = val
+            if val:
+                self.request_flights()
+        elif key == "show_weather_card":
+            self._show_weather_card = val
+        elif key == "show_captions":
+            self._show_captions = val
+        elif key == "favorites_only" and self._immich is not None:
+            self._immich.favorites_only = val
+            with self._lock:
+                self._asset_queue.clear()
+            self._prefetched = None
+            self.request_next_photo()
+        self._sync_settings_ui()
+        self.update()
+
+    def _cycle_interval(self) -> None:
+        steps = (5, 10, 15, 30, 60, 300)
+        cur = int(self.cfg.get("interval_seconds", 10))
+        nxt = steps[(steps.index(cur) + 1) % len(steps)] if cur in steps else 10
+        self._interval_ms = nxt * 1000
+        self._photo_timer.start(self._interval_ms)
+        self._persist_cfg(interval_seconds=nxt)
+        self._sync_settings_ui()
+
+    def _toggle_temp_unit(self) -> None:
+        nxt = "F" if str(self.cfg.get("temp_unit", "C")).upper() == "C" else "C"
+        self._persist_cfg(temp_unit=nxt)
+        self.request_weather()
+        self._sync_settings_ui()
+
+    def _sync_settings_ui(self) -> None:
+        if not self._setting_controls:
+            return
+        for key in ("weather_effects", "show_flights", "show_weather_card", "show_captions", "favorites_only"):
+            btn = self._setting_controls.get(key)
+            if btn is not None:
+                on = bool(self.cfg.get(key, key != "favorites_only"))
+                btn.setText("On" if on else "Off")
+                btn.setProperty("active", on)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+        if "interval" in self._setting_controls:
+            sec = int(self.cfg.get("interval_seconds", 10))
+            self._setting_controls["interval"].setText(f"{sec // 60}m" if sec >= 60 else f"{sec}s")
+        if "temp_unit" in self._setting_controls:
+            self._setting_controls["temp_unit"].setText(f"°{str(self.cfg.get('temp_unit', 'C')).upper()}")
+        if "demo" in self._setting_controls:
+            mode = WEATHER_DEMO_MODES[self._demo_idx] if self._demo_idx >= 0 else None
+            self._setting_controls["demo"].setText(mode[3].replace(" (Demo)", "") if mode else "Live")
+
+    def _ensure_settings_panel(self) -> QtWidgets.QFrame:
+        if self._settings_panel is not None:
+            return self._settings_panel
+        panel = QtWidgets.QFrame(self)
+        panel.setObjectName("QuickSettings")
+        panel.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        panel.setStyleSheet(
+            """
+            #QuickSettings {
+                background: rgba(16, 20, 30, 228);
+                border: 1px solid rgba(255, 255, 255, 42);
+                border-radius: 16px;
+            }
+            QLabel { color: rgba(255, 255, 255, 225); font-size: 13px; background: transparent; }
+            QLabel#Heading { color: rgba(255, 255, 255, 145); font-size: 11px; font-weight: 600; letter-spacing: 1px; }
+            QPushButton {
+                background: rgba(255, 255, 255, 24);
+                color: rgba(255, 255, 255, 210);
+                border: 1px solid rgba(255, 255, 255, 28);
+                border-radius: 10px;
+                padding: 4px 10px;
+                font-size: 12px;
+                min-width: 54px;
+            }
+            QPushButton:hover { background: rgba(255, 255, 255, 42); }
+            QPushButton[active="true"] {
+                background: rgba(56, 152, 255, 195);
+                border-color: rgba(125, 192, 255, 220);
+                color: #ffffff;
+                font-weight: 600;
+            }
+            """
+        )
+        layout = QtWidgets.QVBoxLayout(panel)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+        hdr = QtWidgets.QLabel("QUICK SETTINGS")
+        hdr.setObjectName("Heading")
+        layout.addWidget(hdr)
+
+        def add_row(label: str, key: str, callback: Any) -> None:
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(10)
+            row.addWidget(QtWidgets.QLabel(label), 1)
+            btn = QtWidgets.QPushButton()
+            btn.clicked.connect(callback)
+            self._setting_controls[key] = btn
+            row.addWidget(btn)
+            layout.addLayout(row)
+
+        for label, key in (
+            ("Weather & Sky", "weather_effects"),
+            ("Overhead Flights", "show_flights"),
+            ("Forecast Card", "show_weather_card"),
+            ("Photo Captions", "show_captions"),
+            ("Favorites Only", "favorites_only"),
+        ):
+            add_row(label, key, lambda _checked=False, k=key: self._toggle_option(k))
+
+        add_row("Slide Interval", "interval", self._cycle_interval)
+        add_row("Temp Unit", "temp_unit", self._toggle_temp_unit)
+        add_row("Sky Preview", "demo", lambda _checked=False: (self.cycle_weather_demo(), self._sync_settings_ui()))
+
+        actions = QtWidgets.QHBoxLayout()
+        actions.setSpacing(6)
+        for text, cb in (
+            ("Next", self.request_next_photo),
+            ("Screen", lambda _checked=False: self.showNormal() if self.isFullScreen() else self.showFullScreen()),
+            ("Quit", QtWidgets.QApplication.quit),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(cb)
+            actions.addWidget(b)
+        layout.addSpacing(4)
+        layout.addLayout(actions)
+        panel.setFixedWidth(264)
+        panel.adjustSize()
+        panel.hide()
+        self._settings_panel = panel
+        self._sync_settings_ui()
+        return panel
+
+    def _position_settings_panel(self) -> None:
+        if self._settings_panel is None or self._settings_panel.isHidden():
+            return
+        btn = self._settings_btn_rect()
+        pw = self._settings_panel.width()
+        x = max(12, int(btn.right() - pw))
+        y = int(btn.bottom() + 10)
+        self._settings_panel.move(x, y)
+
+    def _toggle_settings_panel(self, force_close: bool = False) -> None:
+        panel = self._ensure_settings_panel()
+        if force_close or not panel.isHidden():
+            panel.hide()
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor if self._hover_settings else QtCore.Qt.CursorShape.BlankCursor)
+        else:
+            self._sync_settings_ui()
+            panel.adjustSize()
+            panel.show()
+            panel.raise_()
+            self._position_settings_panel()
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        hovered = self._in_settings_hover_zone(event.position())
+        panel_open = self._settings_panel is not None and not self._settings_panel.isHidden()
+        if hovered != self._hover_settings:
+            self._hover_settings = hovered
+            self.update()
+        self.setCursor(QtCore.Qt.CursorShape.ArrowCursor if (hovered or panel_open) else QtCore.Qt.CursorShape.BlankCursor)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        if self._hover_settings:
+            self._hover_settings = False
+            self.update()
+        panel_open = self._settings_panel is not None and not self._settings_panel.isHidden()
+        if not panel_open:
+            self.setCursor(QtCore.Qt.CursorShape.BlankCursor)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            if self._settings_btn_rect().adjusted(-8, -8, 8, 8).contains(event.position()):
+                self._toggle_settings_panel()
+                return
+            if self._settings_panel is not None and not self._settings_panel.isHidden():
+                self._toggle_settings_panel(force_close=True)
+                return
+        super().mousePressEvent(event)
+
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         key = event.key()
+        if key == QtCore.Qt.Key.Key_Escape and self._settings_panel is not None and not self._settings_panel.isHidden():
+            self._toggle_settings_panel(force_close=True)
+            return
         if key in (QtCore.Qt.Key.Key_Escape, QtCore.Qt.Key.Key_Q):
             QtWidgets.QApplication.quit()
         elif key in (QtCore.Qt.Key.Key_Right, QtCore.Qt.Key.Key_Space):
             self.request_next_photo()
         elif key == QtCore.Qt.Key.Key_W:
-            self._weather_effects = not self._weather_effects
-            self.update()
+            self._toggle_option("weather_effects")
         elif key == QtCore.Qt.Key.Key_Period:
             self.cycle_weather_demo()
+            self._sync_settings_ui()
         elif key == QtCore.Qt.Key.Key_F:
             if self.isFullScreen():
                 self.showNormal()
@@ -1520,6 +2092,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
         self._rebuild_scaled_cache()
+        self._position_settings_panel()
 
     def _rebuild_scaled_cache(self) -> None:
         size = self.size()
@@ -1584,6 +2157,28 @@ class PhotoFrameWindow(QtWidgets.QWidget):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def request_flights(self) -> None:
+        loc: tuple[float, float] | None = None
+        if self._weather is not None and self._weather.lat is not None and self._weather.lon is not None:
+            loc = (self._weather.lat, self._weather.lon)
+        elif self.cfg.get("lat") is not None and self.cfg.get("lon") is not None:
+            loc = (float(self.cfg["lat"]), float(self.cfg["lon"]))
+
+        def worker() -> None:
+            try:
+                with requests.Session() as session:
+                    crafts = fetch_overhead_flights(self.cfg, session, loc=loc)
+                self.flights_ready.emit(crafts)
+            except Exception as exc:
+                print(f"Flight fetch failed: {exc}", file=sys.stderr)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @QtCore.Slot(object)
+    def _on_flights_ready(self, crafts: list[AircraftState]) -> None:
+        self._flights = crafts
+        self.update()
+
     @QtCore.Slot(QtGui.QImage, object, str)
     def _on_prefetch_ready(self, img: QtGui.QImage, focal: object, caption: str) -> None:
         focal_pt = focal if isinstance(focal, tuple) else None
@@ -1636,6 +2231,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
     @QtCore.Slot(object)
     def _on_weather_ready(self, data: WeatherData) -> None:
         self._weather = data
+        self._weather_timer.start(5 * 60 * 1000)
         self.update()
 
     def cycle_weather_demo(self) -> None:
@@ -1698,8 +2294,18 @@ class PhotoFrameWindow(QtWidgets.QWidget):
             painter.restore()
 
         def draw_live_weather(refract_pix: QtGui.QPixmap | None = None) -> None:
+            loc: tuple[float, float] | None = None
+            if self._weather is not None and self._weather.lat is not None and self._weather.lon is not None:
+                loc = (self._weather.lat, self._weather.lon)
+            elif self.cfg.get("lat") is not None and self.cfg.get("lon") is not None:
+                loc = (float(self.cfg["lat"]), float(self.cfg["lon"]))
+            utc_now = datetime.now(timezone.utc)
+            vis_flights = self._flights if self._show_flights else None
             if demo is not None:
-                draw_weather_effects(painter, w, h, demo[0], demo[1], now_t, demo[2], backdrop=refract_pix)
+                draw_weather_effects(
+                    painter, w, h, demo[0], demo[1], now_t, demo[2],
+                    backdrop=refract_pix, location=loc, now_utc=utc_now, flights=vis_flights,
+                )
             elif self._weather_effects and self._weather is not None:
                 draw_weather_effects(
                     painter,
@@ -1710,6 +2316,9 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                     now_t,
                     infer_weather_intensity(self._weather.condition),
                     backdrop=refract_pix,
+                    location=loc,
+                    now_utc=utc_now,
+                    flights=vis_flights,
                 )
 
         if p == 0.0 or self._scaled_next is None:
@@ -1858,7 +2467,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         time_baseline_y = h - margin_y - int(22 * scale)
         date_baseline_y = time_baseline_y - time_h - int(10 * scale)
 
-        if self._caption_current:
+        if self._caption_current and self._show_captions:
             cap_font = ui_font(int(12 * scale), QtGui.QFont.Weight.Medium, 1.8 * scale)
             cap_baseline_y = date_baseline_y - date_fm.ascent() - int(10 * scale)
             painter.setFont(cap_font)
@@ -1890,8 +2499,51 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         painter.drawText(ampm_x, time_baseline_y, ampm_str)
 
         # 4. Bottom-right: Frosted glass weather + 5-day forecast card
-        if self._weather is not None:
+        if self._weather is not None and self._show_weather_card:
             self._draw_weather_card(painter, w, h, margin_x, margin_y, scale, self._weather)
+
+        # 4b. Top-left: Subtle small overhead aircraft callsigns
+        if self._flights and self._weather_effects and self._show_flights:
+            fl_font = ui_font(max(7, int(8 * scale)), QtGui.QFont.Weight.Medium, 0.5 * scale)
+            painter.setFont(fl_font)
+            fl_fm = QtGui.QFontMetrics(fl_font)
+            line_step = fl_fm.height() + int(2 * scale)
+            for idx, ac in enumerate(self._flights[:5]):
+                label = f"✈ {ac.callsign}"
+                if ac.ac_type:
+                    label += f" · {ac.ac_type}"
+                label += f" · {max(1, round(ac.alt_ft / 1000))}k ft"
+                ly = margin_y + fl_fm.ascent() + idx * line_step
+                painter.setPen(QtGui.QColor(0, 0, 0, 115))
+                painter.drawText(margin_x + 1, ly + 1, label)
+                painter.setPen(QtGui.QColor(255, 255, 255, 140))
+                painter.drawText(margin_x, ly, label)
+
+        # 4c. Top-right: Hidden hover-reveal settings gear button
+        panel_open = self._settings_panel is not None and not self._settings_panel.isHidden()
+        target_alpha = 1.0 if (self._hover_settings or panel_open) else 0.0
+        self._settings_alpha += (target_alpha - self._settings_alpha) * 0.28
+        if self._settings_alpha > 0.02:
+            btn_r = self._settings_btn_rect()
+            painter.save()
+            painter.setOpacity(self._settings_alpha)
+            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 55), 1.0))
+            painter.setBrush(QtGui.QColor(18, 22, 32, 185))
+            painter.drawEllipse(btn_r)
+            cx_g, cy_g = btn_r.center().x(), btn_r.center().y()
+            gr = btn_r.width() * 0.24
+            pen_g = QtGui.QPen(QtGui.QColor(255, 255, 255, 230), max(1.6, btn_r.width() * 0.055))
+            pen_g.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen_g)
+            for deg in range(0, 360, 45):
+                ang = math.radians(deg)
+                painter.drawLine(
+                    QtCore.QPointF(cx_g + math.cos(ang) * gr * 0.85, cy_g + math.sin(ang) * gr * 0.85),
+                    QtCore.QPointF(cx_g + math.cos(ang) * gr * 1.25, cy_g + math.sin(ang) * gr * 1.25),
+                )
+            painter.setBrush(QtGui.QColor(18, 22, 32, 220))
+            painter.drawEllipse(QtCore.QPointF(cx_g, cy_g), gr * 0.72, gr * 0.72)
+            painter.restore()
 
         # 5. Optional status banner (e.g., missing API key)
         if self._status_msg:
@@ -2068,7 +2720,12 @@ def main() -> int:
     tb_only = bool(cfg.get("thunderbolt_only", False))
 
     screen = pick_target_screen(app, req_idx, req_name, thunderbolt_only=tb_only)
-    win = PhotoFrameWindow(cfg, target_screen_name=screen.name() if screen else "", windowed=args.windowed)
+    win = PhotoFrameWindow(
+        cfg,
+        target_screen_name=screen.name() if screen else "",
+        windowed=args.windowed,
+        config_path=args.config,
+    )
 
     if args.windowed:
         win.resize(1280, 720)

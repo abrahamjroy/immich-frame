@@ -24,7 +24,11 @@
   - **Landscape photos** render full-bleed with subtle Ken Burns pan/zoom and Immich face-aware / upper-third cropping.
   - **Portrait photos** render uncropped and centered with rounded corners and soft drop shadows over a Gaussian-blurred surround (automatically darkened at night).
 - **Turbulent Liquid Wave Transitions**: Smooth right-to-left organic wavefront with optical refraction along the crest, backed by 1-photo background prefetching.
-- **Behind-the-Photo Weather Animations**: Volumetric Beer-Lambert clouds, rolling rainy-window droplets with wet trails, thunderstorms with lightning, layered snow, drifting fog, golden-hour sunbeams, and a real-time 3D-shaded lunar phase moon behind clouds and in front of twinkling stars — following your location's actual sunrise and sunset times.
+- **Behind-the-Photo Sky & Weather Animations**:
+  - **Refractive Rainy Window**: *Heartfelt*-inspired optical ball-lens droplets that refract the portrait backdrop behind them with stick-slip rolling beads, volumetric clouds, lightning storms, layered snow, fog, and golden-hour sunbeams.
+  - **Live Real Sky & Lunar Phase**: Projects 47 real J2000 bright stars dynamically above your configured latitude/longitude, randomized shooting stars, and a 3D cratered moon behind clouds and ahead of stars following actual sunrise/sunset times.
+  - **Live Overhead Flights & Contrails**: Polls public ADS-B traffic (`api.adsb.lol`, no API key required) within visual range (`15 NM`), rendering planes weaving between cloud layers with wispy expanding twin contrails, night nav/beacon/strobe lights, and subtle top-left callsigns.
+- **Hidden Hover-Only Quick Settings**: Move your cursor into the top-right corner to reveal a subtle frosted-glass `⚙` button with live toggles (`Weather & Sky`, `Overhead Flights`, `Forecast Card`, `Photo Captions`, `Favorites Only`), `Slide Interval`, `°C`/`°F`, `Sky Preview`, and quick actions—persisted automatically to `config.json`.
 - **Smart Night Off**: Automatically switches off / blacks out the secondary display on your configured schedule (including per-output power-off via `kscreen-doctor` on KDE Wayland).
 
 ---
@@ -130,7 +134,10 @@ Config path: `~/.config/immich-frame/config.json` (`%USERPROFILE%\.config\immich
   "night_start": "23:30",
   "night_end": "07:00",
   "night_power_off": true,
-  "weather_effects": true
+  "weather_effects": true,
+  "show_flights": true,
+  "show_weather_card": true,
+  "show_captions": true
 }
 ```
 
@@ -149,7 +156,10 @@ Config path: `~/.config/immich-frame/config.json` (`%USERPROFILE%\.config\immich
 | `album_id` | `""` | Shuffle photos from a specific Immich album UUID |
 | `night_start` / `night_end` | `"23:30"` / `"07:00"` | Night schedule (`HH:MM`) to switch off / black out the display |
 | `night_power_off` | `true` | On KDE Wayland, powers off the secondary output via `kscreen-doctor`; falls back to pure black elsewhere |
-| `weather_effects` | `true` | Enable animated weather effects behind portrait photos |
+| `weather_effects` | `true` | Enable animated weather, stars, moon, and sky effects behind portrait photos |
+| `show_flights` | `true` | Show live overhead aircraft within `15 NM` with contrails and top-left callsigns |
+| `show_weather_card` | `true` | Show the bottom-right 5-day forecast card |
+| `show_captions` | `true` | Show `CITY • MONTH YEAR` photo captions above the date |
 
 </details>
 
@@ -157,8 +167,9 @@ Config path: `~/.config/immich-frame/config.json` (`%USERPROFILE%\.config\immich
 
 ## Controls & CLI Flags
 
-| Key | Action |
+| Control | Action |
 |---|---|
+| **Hover top-right corner** | Reveals the hidden `⚙` Quick Settings menu (auto-hides on mouse leave) |
 | `Space` / `→` | Skip to next photo |
 | `.` *(period)* | Cycle through all 12 weather animation demos (`Sunny`, `Clear Night`, `Partly Cloudy`, `Overcast`, `Fog`, `Light Drizzle`, `Rain`, `Heavy Rain`, `Thunderstorm`, `Light Snow`, `Heavy Snow`) and return to `Live` |
 | `W` | Toggle animated weather effects on/off |
