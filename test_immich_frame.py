@@ -30,6 +30,7 @@ def test_parse_open_meteo_next_five_days() -> None:
             "weather_code": [0, 1, 61, 3, 95, 71],
             "temperature_2m_max": [26.1, 27.4, 22.8, 23.0, 21.2, 18.9],
             "temperature_2m_min": [16.2, 17.1, 15.0, 14.4, 13.8, 11.2],
+            "precipitation_probability_max": [40, 10, 80, 20, 90, 50],
         },
     }
     w = frame.parse_open_meteo(payload, "Kyoto")
@@ -37,6 +38,7 @@ def test_parse_open_meteo_next_five_days() -> None:
     assert w.temp == 25
     assert w.condition == "Partly Cloudy"
     assert w.icon == "partly"
+    assert w.summary == "Clear today · High 26° Low 16° · 40% rain"
     assert len(w.forecast) == 5
     assert [d.day_name for d in w.forecast] == ["Sat", "Sun", "Mon", "Tue", "Wed"]
     assert w.forecast[1].icon == "rain"

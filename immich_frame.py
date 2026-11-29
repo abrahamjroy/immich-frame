@@ -100,6 +100,7 @@ class WeatherData:
     sunset: dt_time | None = None
     lat: float | None = None
     lon: float | None = None
+    summary: str = ""
 
 
 @dataclass
@@ -200,6 +201,19 @@ def parse_open_meteo(payload: dict[str, Any], city: str) -> WeatherData:
     lows = daily["temperature_2m_min"]
     sunrises = daily.get("sunrise") or []
     sunsets = daily.get("sunset") or []
+    probs = daily.get("precipitation_probability_max") or []
+    winds = daily.get("wind_speed_10m_max") or []
+
+    # Build a crisp one-line summary for today (daily[0])
+    summary = ""
+    if times and highs and lows:
+        today_label, _ = map_wmo(int(codes[0])) if codes else (cur_label, cur_icon)
+        parts = [f"{today_label} today", f"High {round(float(highs[0]))}° Low {round(float(lows[0]))}°"]
+        if probs and probs[0] is not None and int(probs[0]) >= 15:
+            parts.append(f"{int(probs[0])}% rain")
+        elif winds and winds[0] is not None and float(winds[0]) >= 28.0:
+            parts.append("Breezy")
+        summary = " · ".join(parts)
 
     # Index 0 is today; indices 1..5 are the next five days.
     forecast: list[DayForecast] = []
@@ -223,6 +237,7 @@ def parse_open_meteo(payload: dict[str, Any], city: str) -> WeatherData:
         forecast=forecast,
         sunrise=_parse_iso_time(sunrises[0]) if sunrises else None,
         sunset=_parse_iso_time(sunsets[0]) if sunsets else None,
+        summary=summary,
     )
 
 
@@ -269,7 +284,7 @@ def fetch_weather(cfg: dict[str, Any], session: requests.Session) -> WeatherData
         "latitude": lat,
         "longitude": lon,
         "current": "temperature_2m,weather_code",
-        "daily": "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,wind_speed_10m_max",
         "timezone": "auto",
         "forecast_days": 6,
     }
@@ -564,7 +579,7 @@ def compose_frame_pixmap(
             p.end()
             return out
 
-        bg = tint_layer(backdrop, 120)
+        bg = tint_layer(backdrop, 55)
         ref_pix = tint_layer(refract, 48)
 
         fg_raw = pixmap.scaled(
@@ -1524,8 +1539,13 @@ def draw_weather_effects(
     painter.restore()
 
 
-def draw_weather_icon(painter: QtGui.QPainter, rect: QtCore.QRectF, kind: str) -> None:
-    """Draw a minimalist Apple-style vector weather icon inside rect."""
+def draw_weather_icon(
+    painter: QtGui.QPainter,
+    rect: QtCore.QRectF,
+    kind: str,
+    is_night: bool = False,
+) -> None:
+    """Draw a minimalist Apple-style vector weather icon inside rect (day or night variants)."""
     painter.save()
     painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
     cx, cy = rect.center().x(), rect.center().y()
@@ -1544,6 +1564,20 @@ def draw_weather_icon(painter: QtGui.QPainter, rect: QtCore.QRectF, kind: str) -
             p2 = QtCore.QPointF(sun_cx + math.cos(rad) * (r * 1.75), sun_cy + math.sin(rad) * (r * 1.75))
             painter.drawLine(p1, p2)
 
+    def draw_crescent_moon(m_cx: float, m_cy: float, r: float, with_stars: bool = True) -> None:
+        outer = QtGui.QPainterPath()
+        outer.addEllipse(QtCore.QPointF(m_cx, m_cy), r, r)
+        cut = QtGui.QPainterPath()
+        cut.addEllipse(QtCore.QPointF(m_cx + r * 0.48, m_cy - r * 0.34), r * 0.86, r * 0.86)
+        crescent = outer.subtracted(cut)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor("#E2ECFF"))
+        painter.drawPath(crescent)
+        if with_stars:
+            painter.setBrush(QtGui.QColor(255, 245, 205, 230))
+            for dx, dy, sr in ((r * 0.85, -r * 0.72, r * 0.16), (r * 1.15, -r * 0.15, r * 0.11)):
+                painter.drawEllipse(QtCore.QPointF(m_cx + dx, m_cy + dy), sr, sr)
+
     def draw_cloud(c_cx: float, c_cy: float, w: float, alpha: int = 245) -> None:
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
         painter.setBrush(QtGui.QColor(255, 255, 255, alpha))
@@ -1554,9 +1588,15 @@ def draw_weather_icon(painter: QtGui.QPainter, rect: QtCore.QRectF, kind: str) -
         painter.drawEllipse(QtCore.QPointF(c_cx + w * 0.15, c_cy - h * 0.05), w * 0.17, w * 0.17)
 
     if kind == "sun":
-        draw_sun(cx, cy, s * 0.23)
+        if is_night:
+            draw_crescent_moon(cx - s * 0.04, cy + s * 0.02, s * 0.28, with_stars=True)
+        else:
+            draw_sun(cx, cy, s * 0.23)
     elif kind == "partly":
-        draw_sun(cx - s * 0.14, cy - s * 0.14, s * 0.17)
+        if is_night:
+            draw_crescent_moon(cx - s * 0.16, cy - s * 0.13, s * 0.20, with_stars=False)
+        else:
+            draw_sun(cx - s * 0.14, cy - s * 0.14, s * 0.17)
         draw_cloud(cx + s * 0.05, cy + s * 0.12, s * 0.72)
     elif kind == "cloud":
         draw_cloud(cx, cy + s * 0.04, s * 0.8)
@@ -2290,7 +2330,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
             painter.drawPixmap(0, 0, framed.backdrop)
             if is_night and framed.fg is not None:
                 # Darken blurred surround at night without dimming the foreground photo or weather.
-                painter.fillRect(0, 0, w, h, QtGui.QColor(4, 8, 18, 100))
+                painter.fillRect(0, 0, w, h, QtGui.QColor(4, 8, 18, 222))
             painter.restore()
 
         def draw_live_weather(refract_pix: QtGui.QPixmap | None = None) -> None:
@@ -2500,7 +2540,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
 
         # 4. Bottom-right: Frosted glass weather + 5-day forecast card
         if self._weather is not None and self._show_weather_card:
-            self._draw_weather_card(painter, w, h, margin_x, margin_y, scale, self._weather)
+            self._draw_weather_card(painter, w, h, margin_x, margin_y, scale, self._weather, is_night=is_night)
 
         # 4b. Top-left: Subtle small overhead aircraft callsigns
         if self._flights and self._weather_effects and self._show_flights:
@@ -2570,9 +2610,11 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         margin_y: int,
         scale: float,
         weather: WeatherData,
+        is_night: bool = False,
     ) -> None:
+        has_summary = bool(weather.summary)
         card_w = int(490 * scale)
-        card_h = int(228 * scale)
+        card_h = int((250 if has_summary else 228) * scale)
         pad = int(26 * scale)
         card_rect = QtCore.QRectF(w - margin_x - card_w, h - margin_y - card_h, card_w, card_h)
 
@@ -2581,10 +2623,10 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         painter.setBrush(QtGui.QColor(16, 18, 24, 155))
         painter.drawRoundedRect(card_rect, 26 * scale, 26 * scale)
 
-        # Top row: current weather icon + temp + condition/city
+        # Top row: current weather icon (day/night aware) + temp + condition/city
         icon_size = 58 * scale
         icon_rect = QtCore.QRectF(card_rect.left() + pad, card_rect.top() + pad - 2 * scale, icon_size, icon_size)
-        draw_weather_icon(painter, icon_rect, weather.icon)
+        draw_weather_icon(painter, icon_rect, weather.icon, is_night=is_night)
 
         temp_font = QtGui.QFont("Noto Sans", int(44 * scale))
         temp_font.setWeight(QtGui.QFont.Weight.Light)
@@ -2614,14 +2656,31 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         )
         painter.setFont(cond_font)
         painter.setPen(QtGui.QColor(255, 255, 255, 185))
+        cond_label = (
+            "Clear Night" if (is_night and weather.condition in ("Clear", "Mainly Clear")) else weather.condition
+        )
         painter.drawText(
             QtCore.QRectF(meta_x, card_rect.top() + pad + 26 * scale, meta_w, 24 * scale),
             QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
-            weather.condition,
+            cond_label,
         )
 
+        div_offset = 68
+        if has_summary:
+            sum_font = QtGui.QFont("Noto Sans", int(11.5 * scale))
+            painter.setFont(sum_font)
+            sum_fm = QtGui.QFontMetrics(sum_font)
+            sum_text = sum_fm.elidedText(weather.summary, QtCore.Qt.TextElideMode.ElideRight, int(card_w - 2 * pad))
+            painter.setPen(QtGui.QColor(255, 255, 255, 175))
+            painter.drawText(
+                QtCore.QRectF(card_rect.left() + pad, card_rect.top() + pad + 62 * scale, card_w - 2 * pad, 20 * scale),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                sum_text,
+            )
+            div_offset = 90
+
         # Hairline divider
-        div_y = card_rect.top() + pad + 68 * scale
+        div_y = card_rect.top() + pad + div_offset * scale
         painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 34), 1.0))
         painter.drawLine(QtCore.QPointF(card_rect.left() + pad, div_y), QtCore.QPointF(card_rect.right() - pad, div_y))
 

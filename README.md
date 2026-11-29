@@ -2,7 +2,7 @@
 
 # Immich Photo Frame
 
-**Turn any secondary monitor into an Apple-inspired digital photo frame powered by your self-hosted [Immich](https://immich.app/) library — with live 5-day weather, real lunar phases, and animated ambient weather effects.**
+**Turn any secondary monitor into a clean digital photo frame powered by your self-hosted [Immich](https://immich.app/) library — with live 5-day weather, real lunar phases, and animated ambient weather effects.**
 
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#quick-setup)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#run-from-source)
@@ -19,10 +19,10 @@
 
 ## Highlights
 
-- **Apple StandBy-inspired HUD**: Clean 12-hour clock, date, subtle `CITY • MONTH YEAR` photo caption, and a translucent 5-day forecast card powered by Open-Meteo (no weather API key needed).
+- **Clean Ambient HUD**: Large 12-hour clock, date, subtle `CITY • MONTH YEAR` photo caption, and a translucent 5-day forecast card with day/night weather icons and a one-line daily summary powered by Open-Meteo (no weather API key needed).
 - **Smart Photo Framing**:
   - **Landscape photos** render full-bleed with subtle Ken Burns pan/zoom and Immich face-aware / upper-third cropping.
-  - **Portrait photos** render uncropped and centered with rounded corners and soft drop shadows over a Gaussian-blurred surround (automatically darkened at night).
+  - **Portrait photos** render uncropped and centered with rounded corners and soft drop shadows over a Gaussian-blurred surround (brighter during daytime and deeply darkened at night).
 - **Turbulent Liquid Wave Transitions**: Smooth right-to-left organic wavefront with optical refraction along the crest, backed by 1-photo background prefetching.
 - **Behind-the-Photo Sky & Weather Animations**:
   - **Refractive Rainy Window**: *Heartfelt*-inspired optical ball-lens droplets that refract the portrait backdrop behind them with stick-slip rolling beads, volumetric clouds, lightning storms, layered snow, fog, and golden-hour sunbeams.
