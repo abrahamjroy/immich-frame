@@ -22,13 +22,13 @@
 - **Clean Ambient HUD**: Large 12-hour clock, date, subtle `CITY • MONTH YEAR` photo caption, and a translucent 5-day forecast card with day/night weather icons and a one-line daily summary powered by Open-Meteo (no weather API key needed).
 - **Smart Photo Framing**:
   - **Landscape photos** render full-bleed with subtle Ken Burns pan/zoom and Immich face-aware / upper-third cropping.
-  - **Portrait photos** render uncropped and centered with rounded corners and soft drop shadows over a Gaussian-blurred surround (brighter during daytime and deeply darkened at night).
+  - **Portrait photos** render uncropped and centered with rounded corners and soft drop shadows over a **live 6-phase time-of-day sky** (dawn, morning, noon, evening, dusk, night) synced to local sunrise and sunset.
 - **Turbulent Liquid Wave Transitions**: Smooth right-to-left organic wavefront with optical refraction along the crest, backed by 1-photo background prefetching.
 - **Behind-the-Photo Sky & Weather Animations**:
-  - **Refractive Rainy Window**: *Heartfelt*-inspired optical ball-lens droplets that refract the portrait backdrop behind them with stick-slip rolling beads, volumetric clouds, lightning storms, layered snow, fog, and golden-hour sunbeams.
-  - **Live Real Sky & Lunar Phase**: Projects 47 real J2000 bright stars dynamically above your configured latitude/longitude, randomized shooting stars, and a 3D cratered moon behind clouds and ahead of stars following actual sunrise/sunset times.
+  - **Refractive Rainy Window**: Glass-window droplet physics with drop coalescence, trail shedding, wiped condensation tracks, optical ball-lens refraction of the live sky, volumetric clouds, lightning storms, layered snow, and fog.
+  - **Live Real Sky & Moving Sun / Moon**: Sun traverses dawn → morning → noon → evening with dynamic rotating crepuscular rays; the cratered moon arcs across the night sky with its real lunar phase; 47 J2000 bright stars + meteors shine behind clouds that periodically drift across to occlude both sun and moon.
   - **Live Overhead Flights & Contrails**: Polls public ADS-B traffic (`api.adsb.lol`, no API key required) within visual range (`15 NM`), rendering planes weaving between cloud layers with wispy expanding twin contrails, night nav/beacon/strobe lights, and subtle top-left callsigns.
-- **Hidden Hover-Only Quick Settings**: Move your cursor into the top-right corner to reveal a subtle frosted-glass `⚙` button with live toggles (`Weather & Sky`, `Overhead Flights`, `Forecast Card`, `Photo Captions`, `Favorites Only`), `Slide Interval`, `°C`/`°F`, `Sky Preview`, and quick actions—persisted automatically to `config.json`.
+- **Hidden Hover-Only Quick Settings**: Move your cursor into the top-right corner to reveal a subtle frosted-glass `⚙` button with live toggles (`Weather & Sky`, `Overhead Flights`, `Forecast Card`, `Photo Captions`, `Favorites Only`), `Slide Interval`, `°C`/`°F`, `Sky Preview`, inline `Location` (`City / Auto` or `lat, lon`), and quick actions—persisted automatically to `config.json`.
 - **Smart Night Off**: Automatically switches off / blacks out the secondary display on your configured schedule (including per-output power-off via `kscreen-doctor` on KDE Wayland).
 
 ---

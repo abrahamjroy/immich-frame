@@ -241,6 +241,22 @@ def parse_open_meteo(payload: dict[str, Any], city: str) -> WeatherData:
     )
 
 
+def parse_location_input(raw: str) -> tuple[str, float | None, float | None]:
+    """Parse UI location text into (city, lat, lon): blank/'auto', 'lat, lon', or city name."""
+    text = raw.strip()
+    if not text or text.lower() == "auto":
+        return ("", None, None)
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) == 2:
+        try:
+            lat, lon = float(parts[0]), float(parts[1])
+            if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                return ("", lat, lon)
+        except ValueError:
+            pass
+    return (text, None, None)
+
+
 def resolve_location(cfg: dict[str, Any], session: requests.Session) -> tuple[float, float, str]:
     """Resolve (lat, lon, city) from config, city geocoding, or IP geolocation."""
     if cfg.get("lat") is not None and cfg.get("lon") is not None:
@@ -508,41 +524,165 @@ def compute_crop_origin(
     return max(0, min(scaled_w - target_w, x)), max(0, min(scaled_h - target_h, y))
 
 
-def _build_portrait_backdrops(pixmap: QtGui.QPixmap, target_size: QtCore.QSize) -> tuple[QtGui.QPixmap, QtGui.QPixmap]:
-    """Build (blurred_backdrop, crisp_refract_layer) from one 1/4-res cover crop."""
-    tw, th = target_size.width(), target_size.height()
-    qimg = (
-        pixmap.scaled(
-            max(1, tw // 4),
-            max(1, th // 4),
-            QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            QtCore.Qt.TransformationMode.SmoothTransformation,
-        )
-        .toImage()
-        .convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+@dataclass
+class SkyState:
+    phase: str
+    top_rgb: tuple[int, int, int]
+    mid_rgb: tuple[int, int, int]
+    horizon_rgb: tuple[int, int, int]
+    sun_pos: tuple[float, float] | None
+    sun_alpha: float
+    sun_warmth: float
+    moon_pos: tuple[float, float] | None
+    moon_alpha: float
+    star_alpha: float
+
+
+def _lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    t = max(0.0, min(1.0, t))
+    return (
+        int(round(c1[0] + (c2[0] - c1[0]) * t)),
+        int(round(c1[1] + (c2[1] - c1[1]) * t)),
+        int(round(c1[2] + (c2[2] - c1[2]) * t)),
     )
-    pil_img = Image.frombytes("RGBA", (qimg.width(), qimg.height()), bytes(qimg.constBits()))
 
-    def to_target_pixmap(img_pil: Image.Image) -> QtGui.QPixmap:
-        out_qimg = QtGui.QImage(
-            img_pil.tobytes("raw", "RGBA"),
-            img_pil.width,
-            img_pil.height,
-            img_pil.width * 4,
-            QtGui.QImage.Format.Format_RGBA8888,
-        )
-        scaled = QtGui.QPixmap.fromImage(out_qimg).scaled(
-            target_size,
-            QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            QtCore.Qt.TransformationMode.SmoothTransformation,
-        )
-        bx = max(0, (scaled.width() - tw) // 2)
-        by = max(0, (scaled.height() - th) // 2)
-        return scaled.copy(bx, by, tw, th)
 
-    blurred = to_target_pixmap(pil_img.filter(ImageFilter.GaussianBlur(radius=22)))
-    refract = to_target_pixmap(pil_img.filter(ImageFilter.GaussianBlur(radius=2.2)))
-    return blurred, refract
+def _time_to_minutes(t: dt_time) -> float:
+    return t.hour * 60.0 + t.minute + t.second / 60.0
+
+
+def compute_sky_state(
+    now_local: datetime,
+    weather: WeatherData | None = None,
+    weather_kind: str = "sun",
+    is_storm: bool = False,
+) -> SkyState:
+    """Compute smooth 6-phase sky palette (dawn..night) plus solar/lunar sky positions."""
+    sunrise_m = _time_to_minutes(weather.sunrise) if (weather and weather.sunrise) else (6 * 60 + 15.0)
+    sunset_m = _time_to_minutes(weather.sunset) if (weather and weather.sunset) else (18 * 60 + 15.0)
+    day_len = max(240.0, sunset_m - sunrise_m)
+    midday = 0.5 * (sunrise_m + sunset_m)
+    now_m = _time_to_minutes(now_local.time()) % 1440.0
+
+    keyframes: list[tuple[float, str, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = [
+        (0.0, "night", (4, 8, 22), (9, 17, 40), (16, 28, 56)),
+        (max(1.0, sunrise_m - 52.0), "night", (5, 10, 26), (12, 22, 48), (22, 36, 68)),
+        (max(2.0, sunrise_m - 10.0), "dawn", (24, 34, 78), (116, 72, 108), (232, 128, 86)),
+        (min(midday - 60.0, sunrise_m + 32.0), "morning", (34, 86, 162), (108, 152, 206), (228, 192, 144)),
+        (sunrise_m + day_len * 0.22, "morning", (28, 92, 176), (84, 158, 222), (196, 206, 194)),
+        (midday, "noon", (22, 88, 182), (72, 154, 222), (148, 196, 232)),
+        (sunset_m - day_len * 0.22, "noon", (26, 88, 176), (84, 154, 218), (178, 198, 218)),
+        (max(midday + 40.0, sunset_m - 48.0), "evening", (40, 70, 132), (152, 106, 106), (234, 144, 76)),
+        (min(1436.0, sunset_m + 15.0), "dusk", (20, 28, 70), (84, 50, 98), (174, 80, 90)),
+        (min(1438.0, sunset_m + 58.0), "night", (6, 11, 28), (12, 22, 48), (20, 34, 66)),
+        (1440.0, "night", (4, 8, 22), (9, 17, 40), (16, 28, 56)),
+    ]
+
+    a, b = keyframes[0], keyframes[-1]
+    for i in range(len(keyframes) - 1):
+        if keyframes[i][0] <= now_m <= keyframes[i + 1][0]:
+            a, b = keyframes[i], keyframes[i + 1]
+            break
+    span = max(1e-6, b[0] - a[0])
+    f = (now_m - a[0]) / span
+    phase = a[1] if f < 0.5 else b[1]
+    top_rgb = _lerp_rgb(a[2], b[2], f)
+    mid_rgb = _lerp_rgb(a[3], b[3], f)
+    horizon_rgb = _lerp_rgb(a[4], b[4], f)
+
+    is_dark_sky = phase == "night"
+    if is_storm:
+        wt = 0.52 if not is_dark_sky else 0.40
+        target_t, target_m, target_h = ((6, 10, 20), (12, 18, 32), (18, 24, 40)) if is_dark_sky else ((36, 46, 62), (56, 68, 86), (76, 88, 106))
+        top_rgb = _lerp_rgb(top_rgb, target_t, wt)
+        mid_rgb = _lerp_rgb(mid_rgb, target_m, wt)
+        horizon_rgb = _lerp_rgb(horizon_rgb, target_h, wt)
+    elif weather_kind in ("rain", "cloud", "fog", "snow"):
+        wt = 0.30 if not is_dark_sky else 0.22
+        target_t, target_m, target_h = ((8, 13, 26), (14, 21, 40), (22, 30, 52)) if is_dark_sky else ((68, 86, 110), (102, 120, 144), (132, 146, 166))
+        top_rgb = _lerp_rgb(top_rgb, target_t, wt)
+        mid_rgb = _lerp_rgb(mid_rgb, target_m, wt)
+        horizon_rgb = _lerp_rgb(horizon_rgb, target_h, wt)
+
+    sun_pos: tuple[float, float] | None = None
+    sun_alpha = 0.0
+    sun_warmth = 0.0
+    if sunrise_m - 26.0 <= now_m <= sunset_m + 26.0:
+        u_day = max(0.0, min(1.0, (now_m - sunrise_m) / day_len))
+        elev = math.sin(u_day * math.pi)
+        sun_pos = (0.08 + 0.84 * u_day, 0.42 - 0.345 * elev)
+        sun_warmth = min(1.0, max(0.0, (0.58 - elev) / 0.58))
+        if now_m < sunrise_m:
+            sun_alpha = max(0.0, (now_m - (sunrise_m - 26.0)) / 26.0)
+        elif now_m > sunset_m:
+            sun_alpha = max(0.0, ((sunset_m + 26.0) - now_m) / 26.0)
+        else:
+            sun_alpha = 1.0
+
+    # Lunar arc across night + smooth 25m fade at dusk/dawn horizons (hidden through bright daytime).
+    night_len = max(60.0, 1440.0 - day_len)
+    since_set = (now_m - sunset_m) % 1440.0
+    moon_pos: tuple[float, float] | None = None
+    moon_alpha = 0.0
+    if since_set <= night_len:
+        u_moon = since_set / night_len
+        moon_pos = (0.09 + 0.82 * u_moon, 0.38 - 0.305 * math.sin(u_moon * math.pi))
+        moon_alpha = 0.72 + 0.28 * math.sin(u_moon * math.pi)
+    elif sunset_m - 25.0 <= now_m < sunset_m:
+        moon_pos = (0.09, 0.38)
+        moon_alpha = max(0.0, (now_m - (sunset_m - 25.0)) / 25.0) * 0.72
+    elif sunrise_m < now_m <= sunrise_m + 25.0:
+        moon_pos = (0.91, 0.38)
+        moon_alpha = max(0.0, ((sunrise_m + 25.0) - now_m) / 25.0) * 0.72
+
+    if now_m < sunrise_m - 45.0 or now_m > sunset_m + 50.0:
+        star_alpha = 1.0
+    elif sunrise_m - 45.0 <= now_m <= sunrise_m + 5.0:
+        star_alpha = max(0.0, 1.0 - (now_m - (sunrise_m - 45.0)) / 50.0)
+    elif sunset_m - 5.0 <= now_m <= sunset_m + 50.0:
+        star_alpha = max(0.0, (now_m - (sunset_m - 5.0)) / 55.0)
+    else:
+        star_alpha = 0.0
+
+    return SkyState(
+        phase=phase,
+        top_rgb=top_rgb,
+        mid_rgb=mid_rgb,
+        horizon_rgb=horizon_rgb,
+        sun_pos=sun_pos,
+        sun_alpha=sun_alpha,
+        sun_warmth=sun_warmth,
+        moon_pos=moon_pos,
+        moon_alpha=moon_alpha,
+        star_alpha=star_alpha,
+    )
+
+
+def build_sky_backdrop(w: int, h: int, sky: SkyState) -> QtGui.QPixmap:
+    """Render smooth time-of-day sky gradient (used behind portrait photos and for raindrop refraction)."""
+    pix = QtGui.QPixmap(max(1, w), max(1, h))
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    grad = QtGui.QLinearGradient(0.0, 0.0, 0.0, float(h))
+    grad.setColorAt(0.0, QtGui.QColor(*sky.top_rgb))
+    grad.setColorAt(0.54, QtGui.QColor(*sky.mid_rgb))
+    grad.setColorAt(1.0, QtGui.QColor(*sky.horizon_rgb))
+    p.fillRect(0, 0, w, h, grad)
+
+    if sky.sun_pos is not None and sky.sun_alpha > 0.05:
+        sx, sy = sky.sun_pos[0] * w, sky.sun_pos[1] * h
+        rad = max(w, h) * 0.58
+        glow = QtGui.QRadialGradient(sx, sy, rad)
+        warm_col = _lerp_rgb((255, 224, 158), (255, 148, 92), sky.sun_warmth)
+        ga = int((42 + 65 * sky.sun_warmth) * sky.sun_alpha)
+        glow.setColorAt(0.0, QtGui.QColor(*warm_col, ga))
+        glow.setColorAt(0.5, QtGui.QColor(*warm_col, int(ga * 0.36)))
+        glow.setColorAt(1.0, QtGui.QColor(*warm_col, 0))
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(glow)
+        p.drawEllipse(QtCore.QPointF(sx, sy), rad, rad)
+    p.end()
+    return pix
 
 
 @dataclass
@@ -568,23 +708,9 @@ def compose_frame_pixmap(
     screen_ratio = tw / max(1, th)
 
     if photo_ratio < 1.0 and screen_ratio > 1.0:
-        backdrop, refract = _build_portrait_backdrops(pixmap, target_size)
-
-        def tint_layer(src: QtGui.QPixmap, dark_alpha: int) -> QtGui.QPixmap:
-            out = QtGui.QPixmap(target_size)
-            out.fill(QtGui.QColor("#0B0B0E"))
-            p = QtGui.QPainter(out)
-            p.drawPixmap(0, 0, src)
-            p.fillRect(0, 0, tw, th, QtGui.QColor(0, 0, 0, dark_alpha))
-            p.end()
-            return out
-
-        bg = tint_layer(backdrop, 55)
-        ref_pix = tint_layer(refract, 48)
-
         fg_raw = pixmap.scaled(
-            int(tw * 0.88),
-            int(th * 0.80),
+            int(tw * 0.86),
+            int(th * 0.76),
             QtCore.Qt.AspectRatioMode.KeepAspectRatio,
             QtCore.Qt.TransformationMode.SmoothTransformation,
         )
@@ -606,8 +732,10 @@ def compose_frame_pixmap(
         fp.end()
 
         fx = (tw - fg_raw.width()) // 2 - pad
-        fy = (th - fg_raw.height()) // 2 - pad
-        return FramedPhoto(backdrop=bg, fg=fg_layer, fg_pos=QtCore.QPoint(fx, fy), refract=ref_pix)
+        fy = int(th * 0.535) - fg_raw.height() // 2 - pad
+        stub = QtGui.QPixmap(2, 2)
+        stub.fill(QtGui.QColor("#050914"))
+        return FramedPhoto(backdrop=stub, fg=fg_layer, fg_pos=QtCore.QPoint(fx, fy))
 
     scaled = pixmap.scaled(
         target_size,
@@ -629,7 +757,7 @@ _EFFECT_SEEDS: list[tuple[float, float, float, float]] = [
 ]
 
 _CLOUD_CACHE: dict[tuple[int, int, bool], QtGui.QPixmap] = {}
-_SUN_RAYS_CACHE: QtGui.QPixmap | None = None
+_SUN_RAYS_CACHE: tuple[QtGui.QPixmap, QtGui.QPixmap] | None = None
 _MOON_CACHE: dict[int, QtGui.QPixmap] = {}
 _MOON_SURFACE: tuple[bytes, bytes] | None = None
 _DROPLET_SPRITES: list[QtGui.QPixmap] | None = None
@@ -1000,6 +1128,284 @@ def _get_cloud_for_slot(slot: int, cycle: int, storm: bool = False) -> QtGui.QPi
     return pix
 
 
+class _RainDrop:
+    """Single window-glass water droplet with stick-slip momentum, splat spread, and wake lineage."""
+
+    __slots__ = (
+        "x",
+        "y",
+        "r",
+        "spread_x",
+        "spread_y",
+        "momentum",
+        "momentum_x",
+        "last_spawn",
+        "next_spawn",
+        "parent",
+        "is_new",
+        "killed",
+        "shrink",
+        "variant",
+    )
+
+    def __init__(
+        self,
+        x: float,
+        y: float,
+        r: float,
+        spread_x: float = 0.0,
+        spread_y: float = 0.0,
+        momentum: float = 0.0,
+        momentum_x: float = 0.0,
+        parent: "_RainDrop | None" = None,
+        variant: int = 0,
+    ) -> None:
+        self.x = x
+        self.y = y
+        self.r = r
+        self.spread_x = spread_x
+        self.spread_y = spread_y
+        self.momentum = momentum
+        self.momentum_x = momentum_x
+        self.last_spawn = 0.0
+        self.next_spawn = 14.0
+        self.parent = parent
+        self.is_new = True
+        self.killed = False
+        self.shrink = 0.0
+        self.variant = variant
+
+
+class RainSimulation:
+    """Codrops Raindrops-inspired window droplet physics: coalescence, wake shedding, and wiped mist."""
+
+    def __init__(self, seed: int = 2026) -> None:
+        self._rng = random.Random(seed)
+        self.sim_w = 1920.0
+        self.sim_h = 1080.0
+        self.intensity = ""
+        self.drops: list[_RainDrop] = []
+        self.drizzle_img: QtGui.QImage | None = None
+        self._drizzle_acc = 0.0
+        self._fog_acc = 0.0
+        self._last_t: float | None = None
+
+    def _init_surface(self, sim_w: float, sim_h: float, intensity: str) -> None:
+        self.sim_w = sim_w
+        self.sim_h = sim_h
+        self.intensity = intensity
+        self.drops.clear()
+        self._drizzle_acc = 0.0
+        self._fog_acc = 0.0
+
+        tw, th = max(128, int(round(sim_w * 0.5))), max(72, int(round(sim_h * 0.5)))
+        img = QtGui.QImage(tw, th, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QtGui.QColor(0, 0, 0, 0))
+        sprites = _get_droplet_sprites()
+        p = QtGui.QPainter(img)
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setOpacity(0.76)
+        spec_count = 180 if intensity == "light" else 340
+        for _ in range(spec_count):
+            sx = self._rng.uniform(0.0, tw)
+            sy = self._rng.uniform(0.0, th)
+            u = self._rng.random()
+            sw = 3.2 + (u * u) * 5.4
+            sh = sw * 1.125
+            sp = sprites[self._rng.randint(0, len(sprites) - 1)]
+            p.drawPixmap(QtCore.QRectF(sx - sw / 2, sy - sh / 2, sw, sh), sp, QtCore.QRectF(sp.rect()))
+        p.end()
+        self.drizzle_img = img
+
+        # Warm-start so initial render already shows natural rolling drops and wiped tracks.
+        for _ in range(65):
+            self.step(1.0)
+
+    def _params(self) -> tuple[float, float, int, float, int, float]:
+        if self.intensity == "light":
+            return (6.5, 22.0, 220, 0.28, 2, 14.0)
+        if self.intensity == "heavy":
+            return (9.0, 36.0, 440, 0.65, 5, 42.0)
+        return (8.0, 31.0, 340, 0.45, 4, 26.0)
+
+    def advance_to(self, w: int, h: int, t: float, intensity: str) -> None:
+        sim_h = 1080.0
+        sim_w = max(640.0, sim_h * w / max(1, h))
+        reset_surface = (
+            self.drizzle_img is None
+            or intensity != self.intensity
+            or abs(sim_w - self.sim_w) > 24.0
+        )
+        if reset_surface:
+            self._init_surface(sim_w, sim_h, intensity)
+            self._last_t = t
+            return
+        if self._last_t is None or t < self._last_t:
+            self._last_t = t
+            return
+        elapsed = t - self._last_t
+        self._last_t = t
+        if elapsed > 2.5:
+            for _ in range(25):
+                self.step(1.0)
+            return
+        dt_30 = min(2.0, max(0.05, elapsed * 30.0))
+        self.step(dt_30)
+
+    def step(self, dt: float) -> None:
+        min_r, max_r, max_drops, rain_chance, rain_limit, drizzle_rate = self._params()
+        delta_r = max(1.0, max_r - min_r)
+        area_mult = (self.sim_w * self.sim_h) / (1920.0 * 1080.0)
+        rng = self._rng
+
+        if self.drizzle_img is not None:
+            tw, th = self.drizzle_img.width(), self.drizzle_img.height()
+            sprites = _get_droplet_sprites()
+            p = QtGui.QPainter(self.drizzle_img)
+            p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+            self._fog_acc += dt
+            if self._fog_acc >= 8.0:
+                self._fog_acc = 0.0
+                p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationOut)
+                p.fillRect(0, 0, tw, th, QtGui.QColor(0, 0, 0, 4))
+                p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_SourceOver)
+            self._drizzle_acc += drizzle_rate * dt * area_mult
+            p.setOpacity(0.72)
+            while self._drizzle_acc >= 1.0:
+                self._drizzle_acc -= 1.0
+                dx = rng.uniform(0.0, tw)
+                dy = rng.uniform(0.0, th)
+                u = rng.random()
+                sw = 3.2 + (u * u) * 5.2
+                sh = sw * 1.125
+                sp = sprites[rng.randint(0, len(sprites) - 1)]
+                p.drawPixmap(QtCore.QRectF(dx - sw / 2, dy - sh / 2, sw, sh), sp, QtCore.QRectF(sp.rect()))
+            p.end()
+
+        new_drops: list[_RainDrop] = []
+        limit = max(1, int(math.ceil(rain_limit * dt * area_mult)))
+        for _ in range(limit):
+            if len(self.drops) + len(new_drops) >= max_drops:
+                break
+            if rng.random() > rain_chance * dt * area_mult:
+                continue
+            r = min_r + (rng.random() ** 3) * delta_r
+            drop = _RainDrop(
+                x=rng.uniform(0.0, self.sim_w),
+                y=rng.uniform(-self.sim_h * 0.06, self.sim_h * 0.94),
+                r=r,
+                spread_x=1.5,
+                spread_y=1.5,
+                momentum=1.0 + 0.3 * (r - min_r) + rng.uniform(0.0, 0.5),
+                variant=rng.randint(0, 3),
+            )
+            new_drops.append(drop)
+
+        self.drops.sort(key=lambda d: d.y * self.sim_w + d.x)
+        wipe_segments: list[tuple[float, float, float, float, float]] = []
+        surviving: list[_RainDrop] = []
+        n_drops = len(self.drops)
+
+        for idx, d in enumerate(self.drops):
+            if d.killed:
+                continue
+            slip_prob = max(0.0, (d.r - min_r * 0.85) * (0.11 / delta_r) * dt)
+            if rng.random() <= slip_prob:
+                d.momentum += rng.uniform(0.0, (d.r / max_r) * 4.2)
+
+            if d.r <= min_r and rng.random() <= 0.05 * dt:
+                d.shrink += 0.015
+            d.r -= d.shrink * dt
+            if d.r <= 1.4:
+                d.killed = True
+                continue
+
+            if d.momentum > 0.15:
+                d.last_spawn += d.momentum * dt
+                if d.last_spawn > d.next_spawn and len(surviving) + len(new_drops) < max_drops:
+                    trail = _RainDrop(
+                        x=d.x + 0.1 * rng.uniform(-d.r, d.r),
+                        y=d.y - 0.01 * d.r,
+                        r=max(2.0, d.r * rng.uniform(0.20, 0.45)),
+                        spread_y=min(1.6, 0.14 * d.momentum),
+                        parent=d,
+                        variant=rng.randint(0, 3),
+                    )
+                    new_drops.append(trail)
+                    d.r *= 0.97 ** dt
+                    d.last_spawn = 0.0
+                    d.next_spawn = max(
+                        4.0,
+                        rng.uniform(min_r, max_r) - 2.0 * d.momentum + (max_r - d.r),
+                    )
+
+            d.spread_x *= 0.4 ** dt
+            d.spread_y *= 0.7 ** dt
+
+            prev_x, prev_y = d.x, d.y
+            moved = d.momentum > 0.0
+            if moved:
+                d.y += d.momentum * dt
+                d.x += d.momentum_x * dt
+                if d.y > self.sim_h + d.r * 1.5:
+                    d.killed = True
+                    continue
+
+            active_collision = moved or d.is_new
+            d.is_new = False
+            if active_collision:
+                col_scale = 0.65 + d.momentum * 0.01 * dt
+                end_idx = min(n_drops, idx + 64)
+                for j in range(idx + 1, end_idx):
+                    other = self.drops[j]
+                    if (
+                        other is d
+                        or other.killed
+                        or d.r <= other.r
+                        or d.parent is other
+                        or other.parent is d
+                    ):
+                        continue
+                    dx = other.x - d.x
+                    dy = other.y - d.y
+                    if dx * dx + dy * dy < ((d.r + other.r) * col_scale) ** 2:
+                        merged_r = min(max_r, math.sqrt(d.r * d.r + 0.8 * other.r * other.r))
+                        d.r = merged_r
+                        d.momentum_x += 0.1 * dx
+                        d.spread_x = 0.0
+                        d.spread_y = 0.0
+                        other.killed = True
+                        d.momentum = max(
+                            other.momentum,
+                            min(38.0, d.momentum + 0.04 * merged_r + 1.0),
+                        )
+
+            d.momentum = max(0.0, d.momentum - 0.1 * max(1.0, 0.5 * min_r - d.momentum) * dt)
+            d.momentum_x *= 0.7 ** dt
+            surviving.append(d)
+            if moved and d.r >= 4.5:
+                wipe_segments.append((prev_x, prev_y, d.x, d.y, d.r))
+
+        if wipe_segments and self.drizzle_img is not None:
+            p = QtGui.QPainter(self.drizzle_img)
+            p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationOut)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            for x0, y0, x1, y1, r in wipe_segments:
+                pts = (QtCore.QPointF(x0 * 0.5, y0 * 0.5), QtCore.QPointF(x1 * 0.5, y1 * 0.5))
+                outer_pen = QtGui.QPen(QtGui.QColor(0, 0, 0, 115), max(4.5, r * 0.72))
+                outer_pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+                p.setPen(outer_pen)
+                p.drawLine(*pts)
+                inner_pen = QtGui.QPen(QtGui.QColor(0, 0, 0, 235), max(3.0, r * 0.44))
+                inner_pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+                p.setPen(inner_pen)
+                p.drawLine(*pts)
+            p.end()
+
+        surviving.extend(new_drops)
+        self.drops = surviving[:max_drops]
+
+
 def _get_droplet_sprites() -> list[QtGui.QPixmap]:
     """Pre-render subtle transparent glass-lens shading overlays + cast shadows for water beads."""
     global _DROPLET_SPRITES
@@ -1068,35 +1474,39 @@ def _get_droplet_sprites() -> list[QtGui.QPixmap]:
     return sprites
 
 
-def _get_sun_rays_pixmap() -> QtGui.QPixmap:
-    """Pre-render soft, Gaussian-blurred diagonal volumetric sunbeams with radial fadeout."""
+def _get_sun_rays_sprites() -> tuple[QtGui.QPixmap, QtGui.QPixmap]:
+    """Pre-render two soft Gaussian-blurred radial starburst sprites for dynamic rotating sun rays."""
     global _SUN_RAYS_CACHE
     if _SUN_RAYS_CACHE is not None:
         return _SUN_RAYS_CACHE
-    sw, sh = 480, 270
-    img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    sx, sy = int(sw * 0.90), int(sh * 0.04)
-    for angle, spread, alpha in ((0.48, 0.09, 95), (0.74, 0.11, 78), (1.00, 0.08, 60)):
-        blen = sw * 0.78
-        p2 = (int(sx - math.cos(angle - spread) * blen), int(sy + math.sin(angle - spread) * blen))
-        p3 = (int(sx - math.cos(angle + spread) * blen), int(sy + math.sin(angle + spread) * blen))
-        draw.polygon([(sx, sy), p2, p3], fill=(255, 224, 155, alpha))
-    blurred = img.filter(ImageFilter.GaussianBlur(radius=22))
-    qimg = QtGui.QImage(blurred.tobytes("raw", "RGBA"), sw, sh, sw * 4, QtGui.QImage.Format.Format_RGBA8888)
-    pix = QtGui.QPixmap.fromImage(qimg)
-
-    # Radial fadeout so beams dissolve smoothly without ever hitting the canvas edge.
-    mp = QtGui.QPainter(pix)
-    mp.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
-    fade = QtGui.QRadialGradient(sx, sy, sw * 0.72)
-    fade.setColorAt(0.0, QtGui.QColor(0, 0, 0, 255))
-    fade.setColorAt(0.55, QtGui.QColor(0, 0, 0, 140))
-    fade.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
-    mp.fillRect(0, 0, sw, sh, fade)
-    mp.end()
-
-    _SUN_RAYS_CACHE = pix
+    size = 384
+    cx = cy = size / 2.0
+    outer_r = size * 0.48
+    beam_sets = (
+        ((0.15, 0.11, 210), (0.85, 0.09, 175), (1.70, 0.13, 195), (2.45, 0.08, 165), (3.30, 0.12, 190), (4.45, 0.10, 175), (5.35, 0.11, 185)),
+        ((0.45, 0.10, 185), (1.25, 0.12, 165), (2.10, 0.09, 195), (2.95, 0.13, 160), (3.95, 0.10, 180), (4.95, 0.12, 170)),
+    )
+    out: list[QtGui.QPixmap] = []
+    for beams in beam_sets:
+        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        for angle, spread, alpha in beams:
+            p2 = (int(cx + math.cos(angle - spread) * outer_r), int(cy + math.sin(angle - spread) * outer_r))
+            p3 = (int(cx + math.cos(angle + spread) * outer_r), int(cy + math.sin(angle + spread) * outer_r))
+            draw.polygon([(cx, cy), p2, p3], fill=(255, 242, 204, alpha))
+        blurred = img.filter(ImageFilter.GaussianBlur(radius=14))
+        qimg = QtGui.QImage(blurred.tobytes("raw", "RGBA"), size, size, size * 4, QtGui.QImage.Format.Format_RGBA8888)
+        pix = QtGui.QPixmap.fromImage(qimg)
+        mp = QtGui.QPainter(pix)
+        mp.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
+        fade = QtGui.QRadialGradient(cx, cy, outer_r)
+        fade.setColorAt(0.0, QtGui.QColor(0, 0, 0, 255))
+        fade.setColorAt(0.45, QtGui.QColor(0, 0, 0, 145))
+        fade.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+        mp.fillRect(0, 0, size, size, fade)
+        mp.end()
+        out.append(pix)
+    _SUN_RAYS_CACHE = (out[0], out[1])
     return _SUN_RAYS_CACHE
 
 
@@ -1112,12 +1522,19 @@ def draw_weather_effects(
     location: tuple[float, float] | None = None,
     now_utc: datetime | None = None,
     flights: list[AircraftState] | None = None,
+    rain_sim: RainSimulation | None = None,
+    sky_state: SkyState | None = None,
 ) -> None:
     """Draw generative, layered atmospheric weather effects behind the photo."""
     painter.save()
     painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
     scale_h = h / 1080.0
+    if sky_state is not None:
+        sky = sky_state
+    else:
+        fallback_t = datetime(2026, 1, 1, 0, 15) if is_night else datetime(2026, 1, 1, 8, 30)
+        sky = compute_sky_state(fallback_t, weather_kind=kind, is_storm=(kind == "storm"))
 
     def draw_soft_orb(cx: float, cy: float, r: float, color: QtGui.QColor) -> None:
         g = QtGui.QRadialGradient(cx, cy, r)
@@ -1129,23 +1546,68 @@ def draw_weather_effects(
         painter.drawEllipse(QtCore.QPointF(cx, cy), r, r)
 
     def draw_sun_glow(strength: float = 1.0) -> None:
-        pulse = 0.88 + 0.12 * math.sin(t * 0.55)
-        sx, sy = w * 0.90, h * 0.04
-        painter.save()
-        painter.setOpacity(0.55 * pulse * strength)
-        painter.drawPixmap(0, 0, w, h, _get_sun_rays_pixmap())
-        painter.restore()
-        draw_soft_orb(sx, sy, max(w, h) * 0.46, QtGui.QColor(255, 220, 142, int(85 * pulse * strength)))
-        for dist, r, alpha in ((0.20, 38, 22), (0.34, 22, 26), (0.46, 56, 14)):
-            bx = sx + (w * 0.5 - sx) * dist
-            by = sy + (h * 0.5 - sy) * dist
-            draw_soft_orb(bx, by, r * scale_h, QtGui.QColor(255, 234, 185, int(alpha * pulse * strength)))
+        if sky.sun_pos is None or sky.sun_alpha <= 0.02:
+            return
+        eff = strength * sky.sun_alpha
+        pulse = 0.90 + 0.10 * math.sin(t * 0.55)
+        sx, sy = sky.sun_pos[0] * w, sky.sun_pos[1] * h
+        core_col = _lerp_rgb((255, 244, 198), (255, 168, 98), sky.sun_warmth)
+        halo_col = _lerp_rgb((255, 224, 148), (255, 138, 84), sky.sun_warmth)
 
-    def draw_stars(count: int = 85, opacity: float = 1.0, with_moon: bool = True) -> None:
-        sky = QtGui.QLinearGradient(0, 0, 0, h * 0.56)
-        sky.setColorAt(0.0, QtGui.QColor(6, 12, 34, int(98 * opacity)))
-        sky.setColorAt(1.0, QtGui.QColor(6, 12, 34, 0))
-        painter.fillRect(0, 0, w, int(h * 0.56), sky)
+        # Wide atmospheric corona + counter-rotating dynamic crepuscular light shafts anchored at live sun
+        draw_soft_orb(sx, sy, max(w, h) * 0.44, QtGui.QColor(*halo_col, int(92 * pulse * eff)))
+        sp_a, sp_b = _get_sun_rays_sprites()
+        ray_span = max(w, h) * 0.92
+        for sp, rot_deg, r_op in ((sp_a, t * 1.35, 0.72), (sp_b, -t * 0.90 + 24.0, 0.56)):
+            painter.save()
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Plus)
+            painter.setOpacity(r_op * pulse * eff)
+            painter.translate(sx, sy)
+            painter.rotate(rot_deg)
+            painter.drawPixmap(
+                QtCore.QRectF(-ray_span / 2, -ray_span / 2, ray_span, ray_span),
+                sp,
+                QtCore.QRectF(sp.rect()),
+            )
+            painter.restore()
+
+        # Luminous solar disc & subtle lens bokeh toward screen center
+        sun_r = 26.0 * scale_h
+        draw_soft_orb(sx, sy, sun_r * 3.8, QtGui.QColor(*core_col, int(155 * pulse * eff)))
+        draw_soft_orb(sx, sy, sun_r, QtGui.QColor(255, 250, 232, int(235 * eff)))
+        for dist, r, alpha in ((0.22, 36, 22), (0.36, 22, 26), (0.48, 52, 14)):
+            bx = sx + (w * 0.5 - sx) * dist
+            by = sy + (h * 0.52 - sy) * dist
+            draw_soft_orb(bx, by, r * scale_h, QtGui.QColor(*core_col, int(alpha * pulse * eff)))
+
+    def draw_moon(opacity: float = 1.0) -> None:
+        if sky.moon_pos is None or sky.moon_alpha <= 0.04:
+            return
+        eff_op = opacity * sky.moon_alpha
+        phase = compute_moon_phase(now_utc)
+        illum_frac = 0.5 * (1.0 - math.cos(phase * 2.0 * math.pi))
+        mx, my = sky.moon_pos[0] * w, sky.moon_pos[1] * h
+        draw_soft_orb(
+            mx,
+            my,
+            max(w, h) * (0.11 + 0.14 * illum_frac),
+            QtGui.QColor(185, 212, 255, int((24 + 44 * illum_frac) * eff_op)),
+        )
+        moon_d = 112.0 * scale_h
+        moon_pix = _get_moon_pixmap(phase)
+        painter.save()
+        painter.setOpacity(eff_op)
+        painter.drawPixmap(int(mx - moon_d / 2), int(my - moon_d / 2), int(moon_d), int(moon_d), moon_pix)
+        painter.restore()
+
+    def draw_stars(count: int = 85, opacity: float = 1.0) -> None:
+        eff_op = opacity * sky.star_alpha
+        if eff_op <= 0.03:
+            return
+        sky_top = QtGui.QLinearGradient(0, 0, 0, h * 0.52)
+        sky_top.setColorAt(0.0, QtGui.QColor(5, 10, 28, int(70 * eff_op)))
+        sky_top.setColorAt(1.0, QtGui.QColor(5, 10, 28, 0))
+        painter.fillRect(0, 0, w, int(h * 0.52), sky_top)
 
         # Faint ambient background starfield (keeps sky lush beyond top-magnitude catalog)
         faint_n = max(16, count // 2)
@@ -1153,7 +1615,7 @@ def draw_weather_effects(
             twinkle = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * (1.1 + speed * 1.8) + u * 23.0))
             sx, sy = u * w, v * h * 0.66
             r = (0.7 + 0.75 * sz) * scale_h
-            alpha = int(125 * twinkle * opacity)
+            alpha = int(125 * twinkle * eff_op)
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
             painter.setBrush(QtGui.QColor(228, 236, 255, alpha))
             painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
@@ -1168,20 +1630,20 @@ def draw_weather_effects(
                 extinct = 0.45 + 0.55 * min(1.0, alt_deg / 30.0)
                 twinkle = 0.55 + 0.45 * math.sin(t * (1.3 + (idx % 5) * 0.45) + sx * 0.03)
                 r = (1.1 + 1.55 * mag_w) * scale_h
-                alpha = int(min(250, 240 * min(1.0, 0.45 + 0.55 * mag_w) * extinct * twinkle * opacity))
+                alpha = int(min(250, 240 * min(1.0, 0.45 + 0.55 * mag_w) * extinct * twinkle * eff_op))
                 col = QtGui.QColor(rgb[0], rgb[1], rgb[2], alpha)
                 if vmag <= 1.25:
                     draw_soft_orb(sx, sy, r * 3.4, QtGui.QColor(rgb[0], rgb[1], rgb[2], int(alpha * 0.42)))
                 painter.setPen(QtCore.Qt.PenStyle.NoPen)
                 painter.setBrush(col)
                 painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
-                if vmag <= 0.85 and opacity > 0.6:
+                if vmag <= 0.85 and eff_op > 0.6:
                     arm = (6.0 + 4.0 * mag_w) * scale_h * (0.75 + 0.25 * twinkle)
                     painter.setPen(QtGui.QPen(QtGui.QColor(rgb[0], rgb[1], rgb[2], int(alpha * 0.72)), 1.05 * scale_h))
                     painter.drawLine(QtCore.QPointF(sx - arm, sy), QtCore.QPointF(sx + arm, sy))
                     painter.drawLine(QtCore.QPointF(sx, sy - arm), QtCore.QPointF(sx, sy + arm))
 
-        if opacity > 0.7:
+        if eff_op > 0.7:
             period = 9.0
             epoch = int(t // period)
             local_t = t - epoch * period
@@ -1203,30 +1665,22 @@ def draw_weather_effects(
                 painter.setPen(pen)
                 painter.drawLine(QtCore.QPointF(hx, hy), QtCore.QPointF(tx, ty))
 
-        # Drawn after stars (so stars stay behind the solid moon disc) and before clouds.
-        if with_moon:
-            phase = compute_moon_phase()
-            illum_frac = 0.5 * (1.0 - math.cos(phase * 2.0 * math.pi))
-            mx, my = w * 0.89, h * 0.14
-            draw_soft_orb(
-                mx,
-                my,
-                max(w, h) * (0.14 + 0.16 * illum_frac),
-                QtGui.QColor(185, 212, 255, int((24 + 46 * illum_frac) * opacity)),
-            )
-            moon_d = 148.0 * scale_h
-            moon_pix = _get_moon_pixmap(phase)
-            painter.save()
-            painter.setOpacity(opacity)
-            painter.drawPixmap(int(mx - moon_d / 2), int(my - moon_d / 2), int(moon_d), int(moon_d), moon_pix)
-            painter.restore()
-
     def draw_clouds(density: str = "full", storm: bool = False, layer: str = "all") -> None:
-        if density == "partly":
+        span_mult = 1.0
+        if density == "occasional":
+            # Sparse high/mid wisps gliding across upper sky so clear days/nights still see occasional occlusion.
             slots = (
-                (0.10, 0.03, 0.36, 10.0, 0.58),
-                (0.42, 0.10, 0.34, 14.0, 0.64),
-                (0.72, 0.02, 0.32, 8.5, 0.48),
+                (0.08, -0.01, 0.34, 9.5, 0.44),
+                (0.45, 0.04, 0.30, 12.0, 0.38),
+                (0.78, 0.01, 0.36, 7.5, 0.42),
+            )
+            haze_alpha = 0
+            span_mult = 2.2
+        elif density == "partly":
+            slots = (
+                (0.10, 0.02, 0.36, 10.0, 0.62),
+                (0.42, 0.08, 0.34, 14.0, 0.68),
+                (0.72, 0.01, 0.32, 8.5, 0.52),
             )
             haze_alpha = 14
         elif density == "light":
@@ -1251,7 +1705,7 @@ def draw_weather_effects(
             )
             haze_alpha = 48 if storm else 40
 
-        if layer != "front":
+        if layer != "front" and haze_alpha > 0:
             top_haze = QtGui.QLinearGradient(0, 0, 0, h * 0.46)
             if storm:
                 haze_col = QtGui.QColor(110, 124, 150, haze_alpha)
@@ -1271,14 +1725,14 @@ def draw_weather_effects(
                 continue
             cw = int(w * wf)
             ch = int(cw * (240.0 / 560.0))
-            span = w + cw + 160
+            span = (w + cw + 160) * span_mult
             total = sx * span + t * spd
             cycle = int(total // span)
             cx = int((total % span) - cw - 80)
             cy = int(h * yf + math.sin(t * 0.22 + slot) * 4.0)
             sp = _get_cloud_for_slot(slot, cycle, storm=(storm or is_night))
             painter.save()
-            painter.setOpacity(op * (0.72 if is_night and not storm else 1.0))
+            painter.setOpacity(op * (0.76 if is_night and not storm else 1.0))
             painter.drawPixmap(cx, cy, cw, ch, sp)
             painter.restore()
 
@@ -1414,68 +1868,43 @@ def draw_weather_effects(
             painter.setPen(pen)
             painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x2, y2))
 
-        # Realistic Heartfelt-style water beads on glass (inverted lens refraction + pinned wake beads, no tail lines)
+        # Window condensation + Codrops Raindrops physics (coalescence, wake shedding, wiped tracks)
+        sim = rain_sim if rain_sim is not None else RainSimulation()
+        eff_intensity = "heavy" if is_storm else intensity
+        sim.advance_to(w, h, t, eff_intensity)
+
         drop_sprites = _get_droplet_sprites()
         painter.save()
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
         base_op = painter.opacity()
+
+        if sim.drizzle_img is not None:
+            painter.setOpacity(base_op * (0.48 if is_night else 0.85))
+            painter.drawImage(QtCore.QRectF(0, 0, w, h), sim.drizzle_img, QtCore.QRectF(sim.drizzle_img.rect()))
+
         ref_brush = QtGui.QBrush(backdrop) if (backdrop is not None and not backdrop.isNull()) else None
 
-        def draw_water_bead(cx: float, cy: float, dw: float, variant_idx: int, op: float = 1.0) -> None:
-            dh = dw * 1.125
+        def draw_water_bead(cx: float, cy: float, dw: float, dh: float, variant_idx: int, op: float = 1.0) -> None:
             painter.setOpacity(base_op * op)
-            if ref_brush is not None and dw >= 5.5:
-                # Wide-angle convex ball lens compresses & inverts surrounding sky/ground colors inside the bead
+            lens_w, lens_h = dw * 0.64, dh * 0.64
+            if ref_brush is not None and lens_w >= 4.5:
                 xf = QtGui.QTransform()
                 xf.translate(cx, cy)
-                xf.scale(-0.22, -0.22)
+                xf.scale(-0.24, -0.24)
                 xf.translate(-cx, -cy)
                 ref_brush.setTransform(xf)
                 painter.setPen(QtCore.Qt.PenStyle.NoPen)
                 painter.setBrush(ref_brush)
-                painter.drawEllipse(QtCore.QRectF(cx - dw * 0.32, cy - dh * 0.32, dw * 0.64, dh * 0.64))
+                lens_rect = QtCore.QRectF(cx - lens_w / 2, cy - lens_h / 2, lens_w, lens_h)
+                painter.drawEllipse(lens_rect)
             sp = drop_sprites[variant_idx % len(drop_sprites)]
             painter.drawPixmap(QtCore.QRectF(cx - dw / 2, cy - dh / 2, dw, dh), sp, QtCore.QRectF(sp.rect()))
 
-        # Layer 1: Static condensation mist + clinging beads across the glass
-        mist_count = 45 if intensity == "light" else (85 if intensity == "normal" else 120)
-        for idx, (u, v, _spd, sz) in enumerate(_EFFECT_SEEDS[50 : 50 + mist_count]):
-            bw = (5.0 + 9.0 * (sz ** 1.35)) * scale_h
-            draw_water_bead(u * w, v * h, bw, idx, op=0.86)
-
-        # Layer 2: Stick-slip rolling raindrops distributed cleanly on left/right window flanks + full pane
-        roller_count = 8 if intensity == "light" else (14 if intensity == "normal" else 20)
-        r_mult = 1.30 if (is_storm or intensity == "heavy") else (0.78 if intensity == "light" else 1.0)
-        for idx, (u, v, speed, sz) in enumerate(_EFFECT_SEEDS[:roller_count]):
-            # Spread rollers cleanly across left (0.04..0.30) and right (0.70..0.96) visible flanks plus center
-            flank = idx % 5
-            if flank in (0, 1):
-                col_u = 0.04 + (u * 0.26)
-            elif flank in (2, 3):
-                col_u = 0.70 + (u * 0.26)
-            else:
-                col_u = 0.32 + (u * 0.36)
-            spd = (0.018 + 0.022 * sz) * speed * r_mult
-            # Realistic stick-slip motion down a fixed slightly meandering track
-            prog = (v + t * spd + 0.012 * math.sin(t * 1.8 + idx * 2.1)) % 1.24 - 0.10
-            dx = (col_u + 0.004 * math.sin(prog * 15.0 + idx * 3.1)) * w
-            dy = prog * h
-            dw = (17.5 + 12.5 * sz) * scale_h
-
-            # Fixed vertical positions along the glass where detached wake beads cling and fade after the drop passes
-            for k in range(10):
-                sv = (k + 0.25 + 0.5 * _EFFECT_SEEDS[80 + (idx * 7 + k) % 100][0]) / 10.0
-                age = prog - sv
-                if age < 0.0:
-                    age += 1.24
-                if 0.018 < age < 0.38:
-                    fade = 1.0 - (age - 0.018) / 0.362
-                    sx = (col_u + 0.004 * math.sin(sv * 15.0 + idx * 3.1)) * w
-                    sy = sv * h
-                    sbw = dw * (0.28 + 0.12 * ((k + idx) % 3) * 0.5) * (0.55 + 0.45 * fade)
-                    draw_water_bead(sx, sy, sbw, idx + k, op=fade * 0.85)
-
-            draw_water_bead(dx, dy, dw, idx, op=1.0)
+        for d in sim.drops:
+            dw = d.r * 1.9 * (d.spread_x + 1.0) * scale_h
+            dh = d.r * 2.4 * (d.spread_y + 1.0) * scale_h
+            op = min(1.0, max(0.0, (d.r - 1.4) / 3.8))
+            draw_water_bead(d.x * scale_h, d.y * scale_h, dw, dh, d.variant, op=op)
         painter.restore()
     elif kind == "snow":
         flake_count = 48 if intensity == "light" else (95 if intensity == "normal" else 160)
@@ -1516,22 +1945,23 @@ def draw_weather_effects(
             painter.restore()
         draw_planes(opacity=0.65)
     elif kind == "sun":
-        if is_night:
-            draw_stars(count=85, opacity=1.0, with_moon=True)
-        else:
-            draw_sun_glow(strength=1.0)
+        draw_stars(count=85, opacity=1.0)
+        draw_sun_glow(strength=1.0)
+        draw_moon(opacity=1.0)
+        draw_clouds(density="occasional", storm=False, layer="back")
         draw_planes(opacity=1.0)
+        draw_clouds(density="occasional", storm=False, layer="front")
     elif kind == "partly":
-        if is_night:
-            draw_stars(count=60, opacity=0.85, with_moon=True)
-        else:
-            draw_sun_glow(strength=0.68)
+        draw_stars(count=60, opacity=0.85)
+        draw_sun_glow(strength=0.68)
+        draw_moon(opacity=0.88)
         draw_clouds(density="partly", storm=False, layer="back")
         draw_planes(opacity=0.95)
         draw_clouds(density="partly", storm=False, layer="front")
     else:
-        if is_night:
-            draw_stars(count=35, opacity=0.48, with_moon=True)
+        draw_stars(count=35, opacity=0.48)
+        draw_sun_glow(strength=0.28)
+        draw_moon(opacity=0.45)
         draw_clouds(density="full", storm=False, layer="back")
         draw_planes(opacity=0.88)
         draw_clouds(density="full", storm=False, layer="front")
@@ -1691,6 +2121,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         self._settings_alpha = 0.0
         self._settings_panel: QtWidgets.QFrame | None = None
         self._setting_controls: dict[str, QtWidgets.QPushButton] = {}
+        self._location_input: QtWidgets.QLineEdit | None = None
         self._demo_idx = -1
         self._demo_toast_timer = QtCore.QTimer(self)
         self._demo_toast_timer.setSingleShot(True)
@@ -1716,6 +2147,9 @@ class PhotoFrameWindow(QtWidgets.QWidget):
 
         self._weather: WeatherData | None = None
         self._flights: list[AircraftState] = []
+        self._rain_sim = RainSimulation()
+        self._sky_cache_key: tuple[Any, ...] | None = None
+        self._sky_cache_pix: QtGui.QPixmap | None = None
         self._status_msg = ""
         self._asset_queue: list[str] = []
         self._lock = threading.Lock()
@@ -1956,6 +2390,22 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         self.request_weather()
         self._sync_settings_ui()
 
+    def _apply_location(self) -> None:
+        if self._location_input is None:
+            return
+        city, lat, lon = parse_location_input(self._location_input.text())
+        self._persist_cfg(city=city, lat=lat, lon=lon)
+        self._location_input.clearFocus()
+        self._weather = None
+        self._flights = []
+        self._sky_cache_key = None
+        label = f"{lat:.2f}, {lon:.2f}" if (lat is not None and lon is not None) else (city or "Auto")
+        self._status_msg = f"Location: {label}"
+        self._demo_toast_timer.start(2500)
+        self.request_weather()
+        self._sync_settings_ui()
+        self.update()
+
     def _sync_settings_ui(self) -> None:
         if not self._setting_controls:
             return
@@ -1975,6 +2425,17 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         if "demo" in self._setting_controls:
             mode = WEATHER_DEMO_MODES[self._demo_idx] if self._demo_idx >= 0 else None
             self._setting_controls["demo"].setText(mode[3].replace(" (Demo)", "") if mode else "Live")
+        if self._location_input is not None and not self._location_input.hasFocus():
+            lat, lon = self.cfg.get("lat"), self.cfg.get("lon")
+            city = str(self.cfg.get("city") or "").strip()
+            if lat is not None and lon is not None:
+                self._location_input.setText(f"{float(lat):.2f}, {float(lon):.2f}")
+            elif city:
+                self._location_input.setText(city)
+            else:
+                self._location_input.setText("")
+            resolved = self._weather.city if (self._weather and self._weather.city) else ""
+            self._location_input.setPlaceholderText(f"Auto ({resolved})" if resolved else "City / Auto")
 
     def _ensure_settings_panel(self) -> QtWidgets.QFrame:
         if self._settings_panel is not None:
@@ -1991,6 +2452,15 @@ class PhotoFrameWindow(QtWidgets.QWidget):
             }
             QLabel { color: rgba(255, 255, 255, 225); font-size: 13px; background: transparent; }
             QLabel#Heading { color: rgba(255, 255, 255, 145); font-size: 11px; font-weight: 600; letter-spacing: 1px; }
+            QLineEdit {
+                background: rgba(255, 255, 255, 18);
+                color: #ffffff;
+                border: 1px solid rgba(255, 255, 255, 34);
+                border-radius: 8px;
+                padding: 4px 8px;
+                font-size: 12px;
+            }
+            QLineEdit:focus { border-color: rgba(125, 192, 255, 210); background: rgba(255, 255, 255, 26); }
             QPushButton {
                 background: rgba(255, 255, 255, 24);
                 color: rgba(255, 255, 255, 210);
@@ -1998,7 +2468,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                 border-radius: 10px;
                 padding: 4px 10px;
                 font-size: 12px;
-                min-width: 54px;
+                min-width: 44px;
             }
             QPushButton:hover { background: rgba(255, 255, 255, 42); }
             QPushButton[active="true"] {
@@ -2039,6 +2509,18 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         add_row("Temp Unit", "temp_unit", self._toggle_temp_unit)
         add_row("Sky Preview", "demo", lambda _checked=False: (self.cycle_weather_demo(), self._sync_settings_ui()))
 
+        loc_row = QtWidgets.QHBoxLayout()
+        loc_row.setSpacing(6)
+        loc_row.addWidget(QtWidgets.QLabel("Location"))
+        loc_input = QtWidgets.QLineEdit()
+        loc_input.returnPressed.connect(self._apply_location)
+        self._location_input = loc_input
+        loc_row.addWidget(loc_input, 1)
+        loc_btn = QtWidgets.QPushButton("Set")
+        loc_btn.clicked.connect(self._apply_location)
+        loc_row.addWidget(loc_btn)
+        layout.addLayout(loc_row)
+
         actions = QtWidgets.QHBoxLayout()
         actions.setSpacing(6)
         for text, cb in (
@@ -2051,7 +2533,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
             actions.addWidget(b)
         layout.addSpacing(4)
         layout.addLayout(actions)
-        panel.setFixedWidth(264)
+        panel.setFixedWidth(284)
         panel.adjustSize()
         panel.hide()
         self._settings_panel = panel
@@ -2271,7 +2753,11 @@ class PhotoFrameWindow(QtWidgets.QWidget):
     @QtCore.Slot(object)
     def _on_weather_ready(self, data: WeatherData) -> None:
         self._weather = data
+        self._sky_cache_key = None
         self._weather_timer.start(5 * 60 * 1000)
+        if self._show_flights:
+            self.request_flights()
+        self._sync_settings_ui()
         self.update()
 
     def cycle_weather_demo(self) -> None:
@@ -2287,7 +2773,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         self.update()
 
     def _clear_demo_toast(self) -> None:
-        if self._status_msg.startswith("Weather: "):
+        if self._status_msg.startswith(("Weather: ", "Location: ")):
             self._status_msg = ""
             self.update()
 
@@ -2295,6 +2781,14 @@ class PhotoFrameWindow(QtWidgets.QWidget):
     def _on_status_ready(self, msg: str) -> None:
         self._status_msg = msg
         self.update()
+
+    def _get_sky_backdrop(self, w: int, h: int, sky: SkyState, eff_kind: str) -> QtGui.QPixmap:
+        sun_key = (round(sky.sun_pos[0], 2), round(sky.sun_pos[1], 2)) if sky.sun_pos else None
+        key = (w, h, sky.top_rgb, sky.mid_rgb, sky.horizon_rgb, sun_key, eff_kind)
+        if self._sky_cache_key != key or self._sky_cache_pix is None:
+            self._sky_cache_pix = build_sky_backdrop(w, h, sky)
+            self._sky_cache_key = key
+        return self._sky_cache_pix
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
@@ -2312,14 +2806,29 @@ class PhotoFrameWindow(QtWidgets.QWidget):
         now = datetime.now()
         demo = WEATHER_DEMO_MODES[self._demo_idx] if self._demo_idx >= 0 else None
         is_night = demo[1] if demo is not None else is_weather_night(now, self._weather)
+        eff_kind = demo[0] if demo is not None else (self._weather.icon if self._weather is not None else "sun")
+        eff_intensity = demo[2] if demo is not None else (infer_weather_intensity(self._weather.condition) if self._weather is not None else "normal")
+        sample_now = now
+        if demo is not None:
+            if demo[1] and not is_weather_night(now, self._weather):
+                sample_now = datetime(now.year, now.month, now.day, 0, 20)
+            elif not demo[1] and is_weather_night(now, self._weather):
+                sample_now = datetime(now.year, now.month, now.day, 8, 15)
+        sky = compute_sky_state(sample_now, self._weather, weather_kind=eff_kind, is_storm=(eff_kind == "storm"))
+        sky_pix = self._get_sky_backdrop(w, h, sky, eff_kind)
+
         now_t = time_mod.monotonic()
-        painter.fillRect(0, 0, w, h, QtGui.QColor("#0B0B0E"))
+        painter.fillRect(0, 0, w, h, QtGui.QColor("#050914"))
         p = self._fade_progress if (self._scaled_next is not None and self._fade_progress > 0.0) else 0.0
 
         def draw_backdrop(framed: FramedPhoto, apply_kb: bool) -> None:
             painter.save()
             painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
-            if apply_kb and framed.fg is None:
+            if framed.fg is not None:
+                painter.drawPixmap(0, 0, sky_pix)
+                painter.restore()
+                return
+            if apply_kb:
                 elapsed = max(0.0, now_t - self._photo_shown_at)
                 t = min(1.0, elapsed / max(1.0, self._interval_ms / 1000.0))
                 zoom = 1.015 + 0.03 * t
@@ -2328,12 +2837,9 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                 painter.scale(zoom, zoom)
                 painter.translate(-w / 2.0, -h / 2.0)
             painter.drawPixmap(0, 0, framed.backdrop)
-            if is_night and framed.fg is not None:
-                # Darken blurred surround at night without dimming the foreground photo or weather.
-                painter.fillRect(0, 0, w, h, QtGui.QColor(4, 8, 18, 222))
             painter.restore()
 
-        def draw_live_weather(refract_pix: QtGui.QPixmap | None = None) -> None:
+        def draw_live_weather() -> None:
             loc: tuple[float, float] | None = None
             if self._weather is not None and self._weather.lat is not None and self._weather.lon is not None:
                 loc = (self._weather.lat, self._weather.lon)
@@ -2341,31 +2847,28 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                 loc = (float(self.cfg["lat"]), float(self.cfg["lon"]))
             utc_now = datetime.now(timezone.utc)
             vis_flights = self._flights if self._show_flights else None
-            if demo is not None:
-                draw_weather_effects(
-                    painter, w, h, demo[0], demo[1], now_t, demo[2],
-                    backdrop=refract_pix, location=loc, now_utc=utc_now, flights=vis_flights,
-                )
-            elif self._weather_effects and self._weather is not None:
+            if demo is not None or (self._weather_effects and self._weather is not None):
                 draw_weather_effects(
                     painter,
                     w,
                     h,
-                    self._weather.icon,
+                    eff_kind,
                     is_night,
                     now_t,
-                    infer_weather_intensity(self._weather.condition),
-                    backdrop=refract_pix,
+                    eff_intensity,
+                    backdrop=sky_pix,
                     location=loc,
                     now_utc=utc_now,
                     flights=vis_flights,
+                    rain_sim=self._rain_sim,
+                    sky_state=sky,
                 )
 
         if p == 0.0 or self._scaled_next is None:
             if self._scaled_current is not None:
                 draw_backdrop(self._scaled_current, apply_kb=True)
                 if self._scaled_current.fg is not None:
-                    draw_live_weather(self._scaled_current.refract or self._scaled_current.backdrop)
+                    draw_live_weather()
                     if self._scaled_current.fg_pos is not None:
                         painter.drawPixmap(self._scaled_current.fg_pos, self._scaled_current.fg)
         else:
@@ -2418,12 +2921,7 @@ class PhotoFrameWindow(QtWidgets.QWidget):
                 or self._scaled_next.fg is not None
             )
             if has_portrait:
-                ref_pix = (
-                    (self._scaled_next.refract or self._scaled_next.backdrop)
-                    if self._scaled_next.fg is not None
-                    else (self._scaled_current.refract or self._scaled_current.backdrop if self._scaled_current else None)
-                )
-                draw_live_weather(ref_pix)
+                draw_live_weather()
 
             # C. Foreground portrait photos clipped cleanly to their side of the wave
             if self._scaled_current is not None and self._scaled_current.fg is not None and self._scaled_current.fg_pos is not None:

@@ -29,5 +29,5 @@
 ---
 
 ### Quick Controls
-- **Hover top-right corner**: reveals the hidden `⚙` Quick Settings menu (toggle Weather & Sky, Overhead Flights, Forecast Card, Photo Captions, Favorites Only, Slide Interval, `°C`/`°F`, and Sky Preview)
+- **Hover top-right corner**: reveals the hidden `⚙` Quick Settings menu (Weather & Sky, Overhead Flights, Forecast Card, Photo Captions, Favorites Only, Slide Interval, `°C`/`°F`, Sky Preview, and Location)
 - `Space` / `→` next photo · `.` cycle weather preview · `W` toggle weather · `F` fullscreen · `Esc` / `Q` quit

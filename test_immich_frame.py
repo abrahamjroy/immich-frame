@@ -165,13 +165,91 @@ def test_hover_settings_and_save_config() -> None:
         assert win._show_flights is False
         win._toggle_option("show_captions")
         assert win._show_captions is False
+        assert frame.parse_location_input("Tokyo") == ("Tokyo", None, None)
+        assert frame.parse_location_input("London, UK") == ("London, UK", None, None)
+        assert frame.parse_location_input("12.98, 77.64") == ("", 12.98, 77.64)
+        assert frame.parse_location_input("auto") == ("", None, None)
+
+        assert win._location_input is not None
+        win._location_input.setText("Kyoto")
+        win._apply_location()
+        assert win.cfg["city"] == "Kyoto" and win.cfg["lat"] is None and win.cfg["lon"] is None
+        win._location_input.setText("35.68, 139.76")
+        win._apply_location()
+        assert win.cfg["city"] == "" and win.cfg["lat"] == 35.68 and win.cfg["lon"] == 139.76
+
         saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert saved["immich_api_key"] == "keep_secret"
         assert saved["show_flights"] is False
         assert saved["show_captions"] is False
+        assert saved["lat"] == 35.68 and saved["lon"] == 139.76
         win._toggle_settings_panel(force_close=True)
         assert win._settings_panel.isHidden()
         win.close()
+
+
+def test_rain_simulation_coalescence_and_render() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _app = frame.QtWidgets.QApplication.instance() or frame.QtWidgets.QApplication([])
+    sim = frame.RainSimulation(seed=42)
+    sim.advance_to(1280, 720, 0.0, "normal")
+    assert len(sim.drops) > 0 and sim.drizzle_img is not None
+
+    # Coalescence check: big drop moving onto a nearby smaller drop merges area & boosts momentum.
+    sim.drops.clear()
+    big = frame._RainDrop(x=400.0, y=200.0, r=18.0, momentum=5.0, spread_x=1.0, spread_y=1.0)
+    big.is_new = False
+    small = frame._RainDrop(x=402.0, y=210.0, r=10.0, momentum=0.0)
+    small.is_new = False
+    sim.drops.extend([big, small])
+    sim.step(1.0)
+    assert small.killed is True
+    assert big.r > 18.0 and big.momentum > 5.0
+
+    # Offscreen paint check for both day and night rain.
+    canvas = frame.QtGui.QPixmap(640, 360)
+    canvas.fill(frame.QtCore.Qt.GlobalColor.black)
+    p = frame.QtGui.QPainter(canvas)
+    frame.draw_weather_effects(p, 640, 360, "rain", False, 1.0, "normal", rain_sim=sim)
+    frame.draw_weather_effects(p, 640, 360, "storm", True, 2.0, "heavy", rain_sim=sim)
+    p.end()
+
+
+def test_sky_phases_and_celestial_arcs() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _app = frame.QtWidgets.QApplication.instance() or frame.QtWidgets.QApplication([])
+    w = frame.WeatherData(
+        city="Home",
+        temp=24,
+        condition="Clear sky",
+        icon="sun",
+        forecast=[],
+        sunrise=dt_time(6, 15),
+        sunset=dt_time(18, 15),
+    )
+    dawn = frame.compute_sky_state(datetime(2026, 11, 30, 6, 5), w)
+    morning = frame.compute_sky_state(datetime(2026, 11, 30, 8, 30), w)
+    noon = frame.compute_sky_state(datetime(2026, 11, 30, 12, 15), w)
+    evening = frame.compute_sky_state(datetime(2026, 11, 30, 17, 25), w)
+    dusk = frame.compute_sky_state(datetime(2026, 11, 30, 18, 30), w)
+    night_early = frame.compute_sky_state(datetime(2026, 11, 30, 21, 0), w)
+    night_late = frame.compute_sky_state(datetime(2026, 11, 30, 3, 0), w)
+
+    assert dawn.phase == "dawn" and dawn.sun_pos is not None and dawn.sun_pos[0] < 0.2
+    assert morning.phase == "morning" and morning.sun_pos is not None and 0.15 < morning.sun_pos[0] < 0.45
+    assert morning.moon_pos is None and morning.moon_alpha == 0.0
+    assert noon.phase == "noon" and noon.sun_pos is not None and noon.sun_pos[1] < morning.sun_pos[1]
+    assert noon.moon_pos is None and noon.moon_alpha == 0.0
+    assert evening.phase == "evening" and evening.sun_pos is not None and evening.sun_pos[0] > 0.75
+    assert dusk.phase == "dusk" and dusk.horizon_rgb[0] > dusk.top_rgb[0]
+    assert night_early.phase == "night" and night_late.phase == "night"
+    assert night_early.sun_pos is None and night_early.sun_alpha == 0.0
+    assert night_late.sun_pos is None and night_late.sun_alpha == 0.0
+    assert night_early.moon_pos is not None and night_late.moon_pos is not None
+    assert night_late.moon_pos[0] > night_early.moon_pos[0]
+
+    sky_pix = frame.build_sky_backdrop(640, 360, morning)
+    assert sky_pix.width() == 640 and sky_pix.height() == 360
 
 
 if __name__ == "__main__":
@@ -184,4 +262,6 @@ if __name__ == "__main__":
     test_moon_phase()
     test_real_sky_stars_and_shooting_stars()
     test_hover_settings_and_save_config()
+    test_rain_simulation_coalescence_and_render()
+    test_sky_phases_and_celestial_arcs()
     print("All tests passed.")
